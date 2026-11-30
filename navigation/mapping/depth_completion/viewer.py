@@ -19,7 +19,10 @@ frames.npz (bench/bag_to_frames.py makes one from a rosbag). --save f.rrd writes
 instead of opening the window (open it later with `rerun f.rrd`).
 
 Model depth = model prediction times the global scale. Merged depth = measurement where the
-sensor measured, filled holes elsewhere; pixels discarded by the edge filter are magenta. In
+sensor measured, filled holes elsewhere; pixels discarded by the edge filter are magenta. All
+three depth images use the same colour scale (turbo, 0 m to --max-depth, set on the images and
+as a view override), so equal colours mean equal depth across the panels; hovering shows the
+depth in metres. In
 the merged cloud, all points have their RGB colour; --mark-filled draws the filled points in
 orange instead. Measured and filled points can be toggled separately in the Rerun entity tree
 (cloud/merged/measured, cloud/merged/filled).
@@ -35,6 +38,7 @@ import sys
 import threading
 import time
 
+import cv2
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
@@ -47,6 +51,12 @@ from depth_models import MODELS, load_model  # noqa: E402
 FUSION_KEYS = ("down", "lam", "mu_near", "mu_far", "far_band", "sigma_edge", "z_ref",
                "outlier", "iters", "tol")
 FILLED_COLOR = (255, 140, 0)
+DEPTH_PATHS = ("image/sensor", "image/model", "image/merged/depth")
+
+
+def depth_style(max_depth):
+    """One colour scale for every depth panel: turbo over [0, max_depth]."""
+    return rr.DepthImage.from_fields(colormap="turbo", depth_range=(0.0, max_depth))
 NEAR_M = 3.0
 
 
@@ -108,7 +118,6 @@ def live_frames(a):
             rgb, depth = to_rgb(pair[0]), to_depth(pair[1])
             H, W = rgb.shape[:2]
             if depth.shape != (H, W):
-                import cv2
                 depth = cv2.resize(depth, (W, H), interpolation=cv2.INTER_NEAREST)
             s = W / info.width                      # camera_info may be for another resolution
             yield rgb, depth, info.k[0] * s, info.k[4] * s, info.k[2] * s, info.k[5] * s
@@ -134,8 +143,10 @@ def holdout_error(depth, d_t, pred, fusion_kw, fill_kw, log_s, rng):
     return 100 * float((err / depth[m]).mean()), 100 * float(err.mean())
 
 
-def blueprint(evaluate):
-    image = lambda path, name: rrb.Spatial2DView(origin=path, name=name)
+def blueprint(evaluate, max_depth):
+    # the depth panels get the same colour scale as an override, so the viewer never auto-ranges
+    style = {p: depth_style(max_depth) for p in DEPTH_PATHS}
+    image = lambda path, name: rrb.Spatial2DView(origin=path, name=name, overrides=style)
     # same start view for all clouds: slightly behind and above the camera, looking forward
     eye = rrb.EyeControls3D(position=(0.0, -1.0, -1.5), look_target=(0.0, 0.0, 3.0), eye_up=(0.0, -1.0, 0.0))
     cloud = lambda path, name: rrb.Spatial3DView(origin="cloud", contents=path, name=name, eye_controls=eye)
@@ -188,7 +199,7 @@ def main():
     rr.init("depth_completion_viewer", spawn=a.save is None)
     if a.save:
         rr.save(a.save)
-    rr.send_blueprint(blueprint(a.eval))
+    rr.send_blueprint(blueprint(a.eval, a.max_depth))
     rr.log("cloud", rr.ViewCoordinates.RDF, static=True)
     rr.log("image/merged/discarded", rr.AnnotationContext([rr.AnnotationInfo(1, "discarded", (255, 0, 255))]),
            static=True)
@@ -208,7 +219,7 @@ def main():
         discarded = ~measured & (filled <= 0) & (est > 0)
 
         rr.set_time("frame", sequence=i)
-        depth_img = lambda d: rr.DepthImage(d, meter=1.0, depth_range=(0.0, a.max_depth))
+        depth_img = lambda d: rr.DepthImage(d, meter=1.0, colormap="turbo", depth_range=(0.0, a.max_depth))
         rr.log("image/rgb", rr.Image(rgb))
         rr.log("image/sensor", depth_img(depth))
         rr.log("image/model", depth_img(est))
