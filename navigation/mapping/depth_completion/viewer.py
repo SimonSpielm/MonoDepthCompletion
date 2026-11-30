@@ -201,7 +201,10 @@ def main():
         rr.save(a.save)
     rr.send_blueprint(blueprint(a.eval, a.max_depth))
     rr.log("cloud", rr.ViewCoordinates.RDF, static=True)
-    rr.log("image/merged/discarded", rr.AnnotationContext([rr.AnnotationInfo(1, "discarded", (255, 0, 255))]),
+    # Overlay on the merged depth: class 0 fully transparent, so only discarded pixels are drawn
+    # (opaque magenta) and the turbo colours of the depth below stay unchanged.
+    rr.log("image/merged/discarded", rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
+                                                           rr.AnnotationInfo(1, "discarded", (255, 0, 255))]),
            static=True)
 
     fusion, log_s, rng, err = GradientFusion(**fusion_kw), None, np.random.default_rng(0), None
@@ -224,7 +227,7 @@ def main():
         rr.log("image/sensor", depth_img(depth))
         rr.log("image/model", depth_img(est))
         rr.log("image/merged/depth", depth_img(filled))
-        rr.log("image/merged/discarded", rr.SegmentationImage(discarded.astype(np.uint8)))
+        rr.log("image/merged/discarded", rr.SegmentationImage(discarded.astype(np.uint8), opacity=1.0, draw_order=1.0))
 
         bp = lambda d: backproject(d, rgb, fx, fy, cx, cy, a.stride, a.max_depth)
         for name, d in (("sensor", depth), ("model", est), ("merged/measured", np.where(measured, filled, 0))):
