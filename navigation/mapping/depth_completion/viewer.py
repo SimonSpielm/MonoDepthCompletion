@@ -156,7 +156,10 @@ def blueprint(evaluate, max_depth):
     style = {p: depth_style(max_depth) for p in DEPTH_PATHS}
     image = lambda path, name: rrb.Spatial2DView(origin=path, name=name, overrides=style)
     # same start view for all clouds: slightly behind and above the camera, looking forward
-    eye = rrb.EyeControls3D(position=(0.0, -1.0, -1.5), look_target=(0.0, 0.0, 3.0), eye_up=(0.0, -1.0, 0.0))
+    # orbital: left drag rotates around the target, right drag pans, scroll zooms, double click
+    # on a point centres it
+    eye = rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=(0.0, -1.0, -1.5),
+                            look_target=(0.0, 0.0, 3.0), eye_up=(0.0, -1.0, 0.0))
     cloud = lambda path, name: rrb.Spatial3DView(origin="cloud", contents=path, name=name, eye_controls=eye)
     rows = [rrb.Horizontal(image("image/rgb", "RGB"), image("image/sensor", "Sensor"),
                            image("image/model", "Model"), image("image/merged", "Merged")),
@@ -195,6 +198,7 @@ def main():
     ap.add_argument("--color", default="/camera/color/image_raw")
     ap.add_argument("--depth", default="/camera/depth/image_raw")
     ap.add_argument("--info", default="/camera/color/camera_info")
+    ap.add_argument("--memory-limit", default="8GB", help="data kept by the server; oldest frames dropped beyond")
     a = ap.parse_args()
 
     params = {k: float(v) for k, v in (kv.split("=", 1) for kv in a.set)}
@@ -204,12 +208,12 @@ def main():
     print(f"Loading {a.model} ...")
     model = load_model(a.model, a.num_tokens, stream=not a.per_frame, window=a.window)
     # no local window: serve the data and the web viewer in the local network. The server keeps
-    # at most 2 GB and drops the oldest frames beyond that, so logging never blocks.
+    # at most --memory-limit and drops the oldest frames beyond that, so logging never blocks.
     rr.init("depth_completion_viewer")
     host = socket.gethostname()
     # the browser loads the page from :9090 and the data from :9876; allow that origin (CORS),
     # by hostname or by IP
-    rr.serve_grpc(grpc_port=9876, server_memory_limit="2GB", cors_allow_origin=["http://*:9090"])
+    rr.serve_grpc(grpc_port=9876, server_memory_limit=a.memory_limit, cors_allow_origin=["http://*:9090"])
     rr.serve_web_viewer(web_port=9090, open_browser=False, connect_to=f"rerun+http://{host}:9876/proxy")
     print(f"Rerun web viewer: http://{host}:9090/?url=rerun%2Bhttp://{host}:9876/proxy", flush=True)
     rr.send_blueprint(blueprint(a.eval, a.max_depth))
