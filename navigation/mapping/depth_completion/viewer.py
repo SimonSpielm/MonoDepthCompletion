@@ -207,7 +207,9 @@ def main():
     # at most 2 GB and drops the oldest frames beyond that, so logging never blocks.
     rr.init("depth_completion_viewer")
     host = socket.gethostname()
-    rr.serve_grpc(grpc_port=9876, server_memory_limit="2GB")
+    # the browser loads the page from :9090 and the data from :9876; allow that origin (CORS),
+    # by hostname or by IP
+    rr.serve_grpc(grpc_port=9876, server_memory_limit="2GB", cors_allow_origin=["http://*:9090"])
     rr.serve_web_viewer(web_port=9090, open_browser=False, connect_to=f"rerun+http://{host}:9876/proxy")
     print(f"Rerun web viewer: http://{host}:9090/?url=rerun%2Bhttp://{host}:9876/proxy", flush=True)
     rr.send_blueprint(blueprint(a.eval, a.max_depth))
