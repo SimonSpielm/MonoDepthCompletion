@@ -61,10 +61,9 @@ from depth_fusion import GradientFusion, fill  # noqa: E402
 from depth_models import MOGE, MODELS, load_model  # noqa: E402
 
 
-FUSION_KEYS = ("down", "lam", "mu_near", "mu_far", "far_band", "sigma_edge", "z_ref",
-               "outlier", "iters", "tol")
-FILL_KEYS = ("ema", "edge_jump", "edge_grow")
-INT_KEYS = ("down", "iters", "edge_grow")
+FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
+FILL_KEYS = ("ema", "fly_core", "fly_grow", "fly_margin", "fly_k", "fly_rtol", "fly_frac", "edge_jump", "edge_grow")
+INT_KEYS = ("down", "iters", "mis_win", "edge_grow", "fly_k", "fly_grow")
 DEFAULTS = {}            # otherwise the defaults of depth_fusion.py apply
 NEAR_M = 3.0            # near range for the near metrics
 BLEED_REL = 0.10        # error above which a filled pixel counts as an outlier

@@ -17,9 +17,9 @@ Ground rules:
 | Step | What happens | Code |
 |---|---|---|
 | Depth model | estimates a metric depth for **every** pixel from the RGB image | `depth_models.py` |
+| 0 Flying-pixel filter | removes the soft ramp the model draws across depth edges, which would end up as floating points | `depth_fusion.ramp_pixels` |
 | 1 Global scale | brings the estimate roughly to the scale of the measurement | `depth_fusion.fill` |
 | 2 Gradient fusion | fits the estimate locally to the measurements without destroying its shape | `depth_fusion.GradientFusion` |
-| 3 Edge filter | discards filled pixels at depth edges that would end up as floating points | `depth_fusion.jump_edges` |
 
 This is how it works on a single image row: an object at 1.5 m in front of a wall at 3 m, with
 three holes in the measurement (simplified, 80 pixels instead of 1280):
@@ -136,12 +136,12 @@ not perfectly.
 |---|---|---|---|
 | `moge2-s` | MoGe-2 vits-normal | `moge` | fastest |
 | `moge2-b` | MoGe-2 vitb-normal | `moge` | fast, but clearly more gross errors in large holes |
-| **`moge`** | **MoGe-2 vitl** | `moge` | **default of the ROS node** (600 tokens, 29 Hz on the A6000) |
+| `moge` | MoGe-2 vitl | `moge` | 600 tokens: 29 Hz on the A6000 |
 | `moge2-l-normal` | MoGe-2 vitl-normal | `moge` | like `moge`, with an additional normal head |
 | `moge3-l` | MoGe-3 vitl | `moge` | refinement only with CUDA, otherwise base network only |
 | `depthpro2-s` | Apple Depth Pro 2 S | `depth_pro_2` | weights for research use only |
 | `depthpro2-b` | Apple Depth Pro 2 B | `depth_pro_2` | weights for research use only |
-| `depthpro2-l` | Apple Depth Pro 2 L | `depth_pro_2` | most accurate, weights for research use only |
+| **`depthpro2-l`** | **Apple Depth Pro 2 L** | `depth_pro_2` | **default of the ROS node and the viewer** (single frames): most accurate, thinnest edges; weights for research use only; runtime on the A6000 not measured yet |
 | `depthpro2-h` | Apple Depth Pro 2 H+ | `depth_pro_2` | very large (3.5 GB) |
 
 Runtime and accuracy of the models: [bench/README.md](bench/README.md).
@@ -151,18 +151,19 @@ Settings:
 - **MoGe**: `num_tokens` sets the resolution the network works at. More tokens means slower, but
   not reliably more accurate: on the robot's A6000, MoGe-2 L was more accurate with 600 tokens
   than with 1200 or 2400. The output always has the full image size.
-- **Depth Pro 2**: always works at full resolution and runs in **streaming mode** by default: the
+- **Depth Pro 2**: always works at full resolution. In **streaming mode** (`STREAM = True` in the
+  node, `--stream` in the viewer; off by default) the
   model also sees the previous images (window `STREAM_WINDOW`, default 4 including the current
   one) and becomes steadier over time. This costs time; on the M4 Pro, Depth Pro 2 S needs
   184 ms instead of 134 ms per image, 312 ms with window 16. In return, streaming halves the
   flicker of the completed depth with a static camera: 1.91 % (single frame) → 0.89 % (window
   4) → 0.80 % (window 16), less than MoGe-2 (1.2–1.5 %). With window 4 the accuracy stays the
   same (large holes 1.67 % instead of 1.64 %), with window 16 it drops slightly (1.79 %, more
-  gross errors). Single frames: `STREAM = False` in the node, `--per-frame` in the viewer. For
+  gross errors). For
   comparable numbers the offline benchmark uses single frames by default (streaming with
   `--stream`).
 - **Selection**: at the top of the ROS node `MODEL`, `NUM_TOKENS`, `STREAM`, `STREAM_WINDOW`; in
-  the viewer `--model`, `--num-tokens`, `--per-frame`, `--window`.
+  the viewer `--model`, `--num-tokens`, `--stream`, `--window`.
 
 Pixels the model itself marks as invalid (e.g. sky) or that are farther than 50 m get `inf` and
 are not filled.
@@ -190,8 +191,7 @@ three things at the same time:
 2. **Smooth along surfaces**: neighbouring pixels should have almost the same c, but **not across
    edges** of the model. At an edge the coupling becomes weak (weight
    exp(−|Δ log M| / `sigma_edge`)), so the object gets its own correction and the wall its own.
-3. **Decay**: without measurements nearby, c is slowly pulled to 0, more strongly beyond the
-   range. There the model depth with the global scale remains.
+3. **Decay**: without measurements nearby, c is slowly pulled to 0. There the model depth with the global scale remains.
 
 This is a linear least-squares problem. It is easiest to see on a single image row. The curves
 below are computed with exactly this equation, not drawn:
@@ -211,72 +211,86 @@ below are computed with exactly this equation, not drawn:
 Implementation (`GradientFusion`):
 
 - The computation runs on a grid with half the resolution (`down = 2`). Each grid cell gets a
-  measurement weight from coverage, sensor accuracy (drops with 1/z² beyond 4 m), spread within
-  the cell (edges) and an outlier check against the median.
-- It is solved with preconditioned CG (conjugate gradients) on the GPU, 40 iterations. The start
+  measurement weight from three things: coverage (cells with less than 20 % measured pixels are
+  not used), spread within the cell (cells on an edge count less) and an outlier check against
+  the median.
+- **Measurements of a neighbouring object are dropped.** Model and sensor edges are often a few
+  pixels apart: next to a monitor the sensor still sees the monitor (0.7 m) where the model
+  already sees the chair behind it (1.65 m). Used as data, this strip would pull the whole chair
+  towards the monitor. A measurement is dropped if it is more than 15 % (`mis_tol`) off the model
+  at its own cell but fits the nearest or farthest model depth within 15 cells (`mis_win`) at
+  least twice as well.
+- It is solved with preconditioned CG (conjugate gradients) on the GPU, 80 iterations. The start
   value is the c of the last frame, which speeds up live operation.
-- A second pass with Huber weights damps individual wrong measurements.
-- c is brought to full resolution edge-preserving: when upsampling, only grid points with a
-  similar model depth count, so that c does not smear across edges.
+- c is brought to full resolution bilinearly.
+
+The fusion was reduced to these parts by switching each part off in turn (Depth Pro 2 L, 103
+recorded frames, error in large holes / bleeding at edges). Kept because they matter: the edge
+weight (without it 14.6 % instead of 10.0 % bleeding), the neighbouring-object check (12.9 %),
+the outlier weight (11.1 %). Removed because they did not help: a second Huber pass (its gain
+came only from the extra iterations), a stronger decay behind the measured range, a 1/z² sensor
+weight, edge-preserving upsampling and splitting the image into segments. The reduced fusion is
+slightly better than the full one (large holes 3.12 % instead of 3.25 %, MoGe-2 L 2.70 % instead
+of 2.84 %; bleeding and flicker within 0.2 percentage points). A simpler local alternative
+(averaging the correction of measurements on the same surface, no equation system) was tested
+too; it is as good in large holes but much worse at edges (15–19 % bleeding) and was dropped.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `down` | 2 | grid downsampling |
 | `lam` | 1.0 | strength of the smoothness |
-| `sigma_edge` | 0.05 | jump in log M at which an edge releases the coupling |
-| `mu_near`, `mu_far`, `far_band` | 1e-4, 0.005, 0.15 | decay near / behind the measured range |
-| `z_ref` | 4.0 m | beyond this, trust in the measurement drops with 1/z² |
-| `outlier` | 1.0 | outlier threshold (log units) |
-| `iters` | 40 | CG iterations |
+| `sigma_edge` | 0.05 | jump in log M at which an edge releases the coupling; also the scale of the edge weight |
+| `mu` | 1e-4 | decay of c towards 0 |
+| `outlier` | 1.0 | outlier scale (log units) |
+| `mis_tol`, `mis_win` | 0.15, 15 cells | neighbouring-object check (0 = off) |
+| `iters` | 80 | CG iterations |
 
-### Step 3: edge filter against floating points
+### Step 0: flying-pixel filter on the model depth
 
-The model does not draw a depth jump as a step but as a **soft ramp** over 10 to 30 pixels, like
-a blurred photo. Exactly at edges the Kinect often measures nothing. Without a filter the ramp
-would be filled in: values such as 1.9 m or 2.4 m between an object at 1.5 m and the wall at 3 m.
-In the map these are points floating in the air between object and wall (edge bleeding).
+The model does not draw a depth jump as a step but as a **soft ramp**: an S-shaped slope over
+several pixels, steep in the middle and flat at both ends. Exactly at edges the Kinect often
+measures nothing, so without a filter the ramp would be filled in: values such as 1.9 m or 2.4 m
+between an object at 1.5 m and the wall at 3 m, i.e. points floating in the air (edge bleeding).
 
-The filter does three simple steps: **find the edge → zone around the edge → fill nothing
-there.**
+The filter (`ramp_pixels`) runs on the raw model depth, before everything else, and removes only
+the ramp. The surfaces on both sides stay. Removed pixels are not filled.
 
-1. **Find the edge**: in the corrected model depth, each pixel checks how much 1/depth changes in
-   its 5×5 window. If it jumps by more than `edge_jump` (0.015 1/m), there is an edge. The jump
-   from 1.5 m to 3 m is 0.67 → 0.33 in 1/depth, far above.
-2. **Zone**: the edge is dilated by `edge_grow` (4 px), so that the flat ends of the ramp are
-   included.
-3. **Do not fill**: filled pixels in the zone are discarded and stay empty. Measured pixels
-   always stay.
+1. **Core**: pixels whose depth changes by more than 4 % (`fly_core`) inside their 3×3 window.
+   No real surface is that steep against the viewing ray, so these pixels are surely on a ramp.
+2. **Zone**: the core is dilated by 3 px (`fly_grow`). Only here may more than the core be removed.
+3. **Between**: in a 9×9 window the nearest depth is the foreground, the farthest the background.
+   A zone pixel is removed only if it lies more than 3 % (`fly_margin`) behind the foreground and
+   more than 3 % in front of the background, i.e. on the flat end of the ramp. Pixels on the
+   object or on the wall stay.
 
-![Edge filter](img/edge_filter.svg)
-
-**Why 1/depth and not the depth itself?** The floor runs flat away from the camera. In depth it
-gets steeper and steeper with distance, and a fixed threshold would discard the distant floor as
-an edge. In 1/depth every planar surface is a straight line: the floor is equally steep at every
-distance and stays below the threshold; only real edges jump above it.
-
-![Why 1/z](img/why_inverse_depth.svg)
-
-This is what it looks like in 3D from above. Grey is measured, blue filled, the floor is hidden:
-
-![Top view](img/top_view.png)
-
-Without the filter (left), veils of filled points hang between the objects and the wall. With the
-filter (right) they are gone; the filled surfaces inside the objects remain.
+It is five pooling passes, about 1 ms on a GPU. On the raw model output of 4 recordings (judged
+against the sensor: flying = lies between foreground and background, good = within 5 % of the
+sensor) it removes 4.0 % of all pixels for Depth Pro 2 L and 4.5 % for MoGe-2 L 2400, of which
+only 0.7 % / 1.0 % of the good pixels. The old edge filter (`jump_edges`: discard everything
+within 4 px of a jump in 1/z) removed 15 % of all pixels, including 5–8 % of the good ones (27 %
+for PointDiT), and is now off by default (`edge_jump=0`).
 
 **Limits**
 
-- In the zone around edges the depth stays empty. Of the holes directly at depth edges, about one
-  fifth is filled (21 %). A small residue remains: 0.04 % of the edge pixels are still filled with
-  more than 10 % error. With `edge_grow=8` it is 0 %, but 7 percentage points fewer of the real
-  holes are filled.
-- Very close surfaces seen almost exactly from the side (e.g. a wall the robot drives along at
-  less than ~0.5 m) also change strongly in 1/depth and are discarded as an edge. On the left of
-  the top view, a surface seen at a grazing angle disappears, probably such a case.
+- The zone grows in every direction, so a slanted surface next to an edge (floor in front of a
+  chair) can count as "between" and is removed too.
+- Jumps smaller than about 6 % (twice `fly_margin`) are only cut at the core.
+- The floor far away changes by more than 4 % per pixel and counts as core beyond about 10 m.
+- Edges of the model that are a few pixels off the real edge are not flying pixels and stay. In
+  the benchmark this is most of the remaining error at edges (thin objects such as chair legs at
+  the wrong depth): 10 % of the filled pixels directly at edges are off by more than 10 %
+  (Depth Pro 2 L), where the old edge filter filled only a quarter of these pixels.
+
+An alternative 3D filter (`flying_pixels`: a point needs enough neighbours within a radius that
+grows with depth) is gentler but catches fewer flying pixels; it can be switched on with `fly_k=7`.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `edge_jump` | 0.015 1/m | jump in 1/depth (in the 5×5 window) above which there is an edge, 0 = filter off |
-| `edge_grow` | 4 px | width of the zone around an edge in which nothing is filled (8 px: no bleeding, but less area) |
+| `fly_core` | 0.04 | relative depth change in the 3×3 window that counts as ramp core, 0 = filter off |
+| `fly_grow` | 3 px | how far from the core the flat ends of the ramp are searched |
+| `fly_margin` | 0.03 | how clearly a pixel must lie between foreground and background |
+| `fly_k`, `fly_rtol`, `fly_frac` | 0, 0.02, 0.5 | optional 3D neighbour filter (window, radius, share) |
+| `edge_jump`, `edge_grow` | 0, 4 px | old edge filter, off |
 
 ## ROS node
 
@@ -295,13 +309,17 @@ completion: in 14.2 Hz | out 8.1 Hz | latency 180 ms | convert 0.6 | model 53.0 
 | File | Content |
 |---|---|
 | `depth_models.py` | models, `load_model(name)` |
-| `depth_fusion.py` | `fill` (steps 1–3), `global_scale`, `GradientFusion`, `jump_edges` |
+| `depth_fusion.py` | `fill` (steps 0–2), `ramp_pixels`, `global_scale`, `GradientFusion`, `flying_pixels`, `jump_edges` |
 | `depth_completion_node.py` | ROS node (step 3 of the pipeline) |
-| `viewer.py` | Rerun window: RGB, sensor, model and merged depth plus one 3D point cloud each; live via ROS or offline with `--frames f.npz`. Discarded pixels magenta, filled points in RGB (orange with `--mark-filled`), filter switchable with `--set edge_jump=0`, `--eval` shows the error below 3 m as a curve |
+| `viewer.py` | Rerun web viewer with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth. Bottom, in 3D: sensor only, model only, merged (filled points orange), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
 | `bench/` | offline benchmark without ROS, with its own documentation and all results: [bench/README.md](bench/README.md) |
 
 ```bash
-python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 600
+python navigation/mapping/depth_completion/viewer.py
+```
+
+```bash
+python navigation/mapping/depth_completion/viewer.py --frames rosbags/frames/octomap.npz rosbags/frames/rosbag.npz
 ```
 
 The viewer opens no window: it serves the web viewer in the local network (ports 9876 and

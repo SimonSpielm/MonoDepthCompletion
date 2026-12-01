@@ -39,14 +39,14 @@ ROS 2 topics (exception: the camera input via LN), following the rules in
 |---|---|---|---|---|
 | 1 | `ln_camera_publisher.py` | Reads the Azure Kinect via k4a and publishes RGB, registered depth and K with a timestamp on LN. **Only with a locally connected camera**; on the real system the driver does this. | k4a | LN `camera.perception/*` |
 | 2 | `ln_ros_camera_bridge.py` | LN camera data 1:1 to ROS. `read()` blocks, so no timer: every frame is forwarded at once. `camera_info` is sent once, latched. | LN | `/camera/color/*`, `/camera/depth/image_raw` |
-| 3 | `depth_completion/depth_completion_node.py` | Monocular depth model (MoGe-2/3 or Depth Pro 2, default MoGe-2 L with 600 tokens, 29 Hz on the robot's RTX A6000) + gradient fusion (CG on the GPU) + edge filter fill the holes of the sensor depth. Measured pixels stay unchanged. Publishes only the completed depth. | `/camera/depth/image_raw` (trigger), `/camera/color/image_raw`, `camera_info` | `/camera/completed/depth/image_raw` |
+| 3 | `depth_completion/depth_completion_node.py` | Monocular depth model (MoGe-2/3 or Depth Pro 2, default Depth Pro 2 L) + flying-pixel filter + gradient fusion (CG on the GPU) fill the holes of the sensor depth. Measured pixels stay unchanged. Publishes only the completed depth. | `/camera/depth/image_raw` (trigger), `/camera/color/image_raw`, `camera_info` | `/camera/completed/depth/image_raw` |
 | 4 | `camera_frame_filter.py` | TF at the frame stamp, min/max range, flying pixels at depth edges, masks humans (`--mask_humans`) and the robot arm (`--filter_robot`), publishes the filtered depth (+ point cloud). `--depth_source raw` uses the raw depth (without step 3). | `/camera/completed/depth/image_raw` (trigger), colour (`--mask_humans`), `camera_info` | `/tf`, `/camera/filtered/*` |
 | 5 | `start_nvblox.py` | TSDF map from the filtered depth; per frame: integrate, query the occupied voxels around the camera, remove isolated voxels (speckles), publish. LN service `nvblox.reset_map`. | `/camera/filtered/depth/image_raw` (trigger), colour, `camera_info` | `/nvblox/occupied_points_rgb` |
 | 5' | `start_octomap_mapping.py` | Alternative: ROS `octomap_server` on the filtered point cloud. | `/camera/filtered/points` | `/octomap_point_cloud_centers` |
 | 6 | `collision_map_provider.py` | `CollisionMapProvider`: fetches the map (nvblox or octomap, `MAP_BACKEND`) into Python, builds a COAL octree / AABBs / FROCC map and optionally filters out an object. | map topic | Python API |
 
 Everything about step 3 is in the subfolder `depth_completion/`: ROS node, models
-(`depth_models.py`), fusion and edge filter (`depth_fusion.py`), live viewer (`viewer.py`) and
+(`depth_models.py`), flying-pixel filter and fusion (`depth_fusion.py`), live viewer (`viewer.py`) and
 offline benchmark (`bench/`); details with drawings in
 [depth_completion/README.md](depth_completion/README.md).
 Helper modules: `pipeline_io.py` (QoS profiles, colour lookup by stamp, status line),
@@ -95,9 +95,36 @@ All stages follow the same rules (implemented in `pipeline_io.py`):
 | `qos_buffer(10)` | reliable, keep last 10 | colour images |
 | `qos_latched()` | reliable, keep last 1, transient local | `camera_info` |
 
-**Rosbags:** a reliable subscriber receives nothing from a best-effort publisher. If a bag was
-recorded with best-effort QoS (`reliability: 2` in `offered_qos_profiles` of `metadata.yaml`),
-play it with a QoS override to reliable (`ros2 bag play --qos-profile-overrides-path`).
+### Replaying a rosbag
+
+Play only the camera topics of the bag and start every stage except the bridge (the bag
+replaces it). The camera pose is still published by step 4 from the live LN odometry, not
+from the recording, so the map is only correct for bags in which the platform does not move.
+
+`camera_info` is latched in the pipeline, but a bag replays it as volatile, which a
+transient-local subscriber does not accept. Override the QoS with [bag_qos.yaml](bag_qos.yaml):
+
+```yaml
+/camera/color/camera_info:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+```
+
+```bash
+ros2 bag play <bag> --loop --topics /camera/color/image_raw /camera/depth/image_raw /camera/color/camera_info --qos-profile-overrides-path navigation/mapping/bag_qos.yaml
+```
+
+- **Loop:** when the stamps jump back (`--loop` or a restarted bag), nvblox clears its TF
+  buffer and the map and starts again. Without this the TF buffer keeps the newest stamps of
+  the previous pass and rejects all older poses (`TF_OLD_DATA`).
+- **No `/tf` from the bag:** the bag's `/tf` would publish the same frames as step 4.
+- **No sim time needed:** all stages work with the header stamps. The `latency` of the status
+  lines is meaningless for bag data (measured against the wall clock).
+- **Best-effort bags:** a reliable subscriber receives nothing from a best-effort publisher. If
+  a bag was recorded with best-effort QoS (`reliability: 2` in `offered_qos_profiles` of
+  `metadata.yaml`), add those topics to the override file with `reliability: reliable`.
 
 ## Starting
 
@@ -145,30 +172,33 @@ Step 6 is not started; `Arm_Collision_Model` instantiates it.
 
 ## Dev viewer
 
-`depth_completion/viewer.py` shows in one Rerun window RGB, sensor depth, model depth and merged
-depth, and below them the 3D point cloud of each of these depths (rotatable with the mouse). It
-runs exactly the code of step 3 (`depth_models` + `depth_fusion.fill`). It is not part of the
+`depth_completion/viewer.py` shows the three steps of step 3 side by side in the Rerun web
+viewer. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels
+magenta) and merged depth. Bottom, as 3D point clouds (rotatable with the mouse): sensor only,
+model only, merged with the filled points in orange, and merged with all points in RGB. It runs
+exactly the code of step 3 (`depth_models` + `depth_fusion.fill`). It is not part of the
 production chain: it subscribes the raw bridge topics, publishes nothing and can run next to the
-pipeline (own model in GPU memory). With `--frames f.npz` it plays a recording without ROS
-instead, with `--eval` it also shows the error below 3 m as a curve over time.
+pipeline (own model in GPU memory). With `--frames a.npz b.npz` it plays recordings without ROS
+instead, one scene per file (choose it in the recording list at the top left); with `--eval` it
+also shows the error below 3 m as a curve over time.
 
 ```bash
-python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 600
+python navigation/mapping/depth_completion/viewer.py
 ```
 
 ```bash
-python navigation/mapping/depth_completion/viewer.py --model depthpro2-s --window 4
+python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 2400
 ```
 
 ```bash
-python navigation/mapping/depth_completion/viewer.py --frames recording.npz
+python navigation/mapping/depth_completion/viewer.py --frames recording.npz other.npz
 ```
 
 ```bash
-python navigation/mapping/depth_completion/viewer.py --set edge_jump=0
+python navigation/mapping/depth_completion/viewer.py --set fly_core=0
 ```
 
-The last call switches the edge filter off for comparison. There is one node and one viewer for
+The last call switches the flying-pixel filter off for comparison. There is one node and one viewer for
 all models; the model is chosen by name.
 
 ## Design decisions
@@ -211,13 +241,12 @@ reset service while frames arrive.
 
 **No comet tails at edges.** Monocular models draw object edges as a soft ramp, and exactly there
 the ToF sensor often measures nothing. Without countermeasure, the ramp ends up in the map as a
-tail between foreground and background. `depth_fusion.fill` therefore finds edges in the estimated
-depth (jump in 1/depth > `edge_jump`), dilates them by `edge_grow` pixels and fills nothing there
-(measured pixels always stay; flying pixels in the measurement are removed by step 4). 1/depth
-instead of depth, because a floor seen at a grazing angle is equally steep in it at every
-distance and does not count as an edge. On 6 recordings this reduces edge bleeding from 32 % to
-0.04 % (0 % with `edge_grow=8`, at less filled area); details in
-`depth_completion/bench/README.md`.
+tail between foreground and background. `depth_fusion.fill` therefore removes the ramp from the
+model depth before anything else (`ramp_pixels`: a steep core, grown only into pixels that lie
+between foreground and background), so the surfaces on both sides stay and only the floating
+points go (measured pixels always stay; flying pixels in the measurement are removed by step 4).
+On 4 recordings it removes about 4 % of the model pixels instead of 15 % with the earlier edge
+filter; details in `depth_completion/README.md`.
 
 **Filtering after completion.** Humans and the arm are masked in step 4, i.e. *after* step 3. The
 model thus sees the whole image (better scale), and whatever was filled into arm or human areas

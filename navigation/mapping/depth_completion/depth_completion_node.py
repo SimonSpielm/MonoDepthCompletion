@@ -19,15 +19,16 @@ before its colour image therefore simply waits for it. While a frame is processe
 only the newest depth image (QoS keep last 1), so older frames are dropped instead of queued.
 
 Pipeline (details in README.md and depth_fusion.py):
-1. The model (MODEL, see depth_models.py) predicts metric depth, using the real focal length
+0. The model (MODEL, see depth_models.py) predicts metric depth, using the real focal length
    from camera_info.
+1. Flying-pixel filter on the model depth: the soft ramp the model draws across depth
+   discontinuities is removed (steep core, grown into pixels between foreground and
+   background); removed pixels are not filled.
 2. Global scale: median(measurement / model), smoothed over time.
 3. Gradient fusion: correction field c (log D = log M + c) that matches the measurements, is
    smooth along surfaces (the model provides the shape), does not act across edges and decays
    to 0 behind the measured range. Solved with preconditioned CG on the GPU. Measured pixels
    are never changed.
-4. Edge filter against floating points: filled pixels next to jumps in inverse depth are
-   discarded.
 
 Usage (conda env with torch and the model package, ROS sourced):
     python navigation/mapping/depth_completion/depth_completion_node.py
@@ -53,12 +54,16 @@ from sensor_msgs.msg import CameraInfo, Image
 
 # Model (depth_models.MODELS) / resolution. Measured on the robot's RTX A6000, 1280x720, incl.
 # completion (bench/run_suite.py, report rmc-lx0481_20261127_1009), error < 3 m in large holes:
-#   moge     600:  34 ms, 1.39 %, gross 1.1 %  <- default
+#   moge     600:  34 ms, 1.39 %, gross 1.1 %
+#   moge3-l 2400:  ~167 ms (refinement 3 steps), 1.75 %, gross 1.4 %, ~6 Hz
 #   moge2-b  600:  28 ms, 1.98 %, gross 3.7 %  | moge2-s 600: 24 ms, 2.55 %, gross 5.1 %
 #   depthpro2-b stream 4: 52 ms, 1.56 %, steadier (flicker 0.9 vs 1.2 %), research licence
-MODEL = "moge"
-NUM_TOKENS = 600
-STREAM = True         # Depth Pro 2 only: streaming mode (attends to previous frames, steadier)
+#   depthpro2-l per frame: thinnest edges of all models, with the flying-pixel filter
+#                large holes 3.1 %, bleeding at edges 10 % (bench, 4 recordings, Mac)  <- set here;
+#                runtime on the A6000 not measured yet
+MODEL = "depthpro2-l"
+NUM_TOKENS = 2400     # MoGe only
+STREAM = False        # Depth Pro 2 only: streaming mode (attends to previous frames, steadier)
 STREAM_WINDOW = 4     # frames attended incl. the current one (M4 Pro, S: 4 -> 184 ms, 16 -> 312 ms; 16 adds gross errors)
 
 

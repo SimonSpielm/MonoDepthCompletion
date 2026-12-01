@@ -1,32 +1,30 @@
 #!/usr/bin/env python3
 """
-Viewer for the depth completion, in the Rerun web viewer (no local window):
+Viewer for the depth completion, in the Rerun web viewer (no local window). It shows the three
+steps of the node side by side:
 
-    top:     RGB | sensor depth | model depth | merged depth
-    bottom:  3D point cloud of the sensor | of the model | of the merged depth
+    top:     RGB | sensor depth | model depth + flying-pixel filter | merged depth
+    bottom:  3D: sensor only | model only | merged (filled orange) | merged (all in RGB)
 
-All views are synchronised; the 3D views can be rotated and zoomed with the mouse. Runs exactly
-the code of the ROS node (depth_models.py + depth_fusion.fill), only with a display.
+Model depth = model prediction times the global scale; pixels removed by the flying-pixel
+filter are magenta (image and cloud). Merged = measurement where the sensor measured, filled
+holes elsewhere. All depth images use the same colour scale (turbo, 0 m to --max-depth), so
+equal colours mean equal depth; hovering shows the depth in metres. All views are synchronised;
+the 3D views can be rotated (left drag), panned (right drag) and zoomed (scroll).
 
-    python navigation/mapping/depth_completion/viewer.py                       # live, ROS 2
-    python navigation/mapping/depth_completion/viewer.py --model depthpro2-s       # streaming mode
-    python navigation/mapping/depth_completion/viewer.py --frames f.npz        # offline, no ROS
-    python navigation/mapping/depth_completion/viewer.py --set edge_jump=0           # edge filter off
-    python navigation/mapping/depth_completion/viewer.py --eval        # + error below 3 m over time
+Runs exactly the code of the ROS node (depth_models.py + depth_fusion.fill), only with a display.
+
+    python navigation/mapping/depth_completion/viewer.py                         # live, ROS 2
+    python navigation/mapping/depth_completion/viewer.py --frames a.npz b.npz    # offline, no ROS
+    python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 2400
+    python navigation/mapping/depth_completion/viewer.py --set fly_core=0        # filter off
+    python navigation/mapping/depth_completion/viewer.py --eval                  # + error below 3 m
+
+Offline, every frames.npz becomes its own recording; choose the scene in the recording list at
+the top left. Live mode subscribes the raw bridge topics (--color, --depth, --info).
 
 The script serves the data (gRPC, port 9876) and the web viewer (port 9090) on all interfaces
 and prints the link; open it in a browser on any machine in the local network.
-
-Live mode subscribes the raw bridge topics (--color, --depth, --info). Offline mode plays a
-frames.npz.
-
-Model depth = model prediction times the global scale. Merged depth = measurement where the
-sensor measured, filled holes elsewhere; pixels discarded by the edge filter are magenta. All
-three depth images use the same colour scale (turbo, 0 m to --max-depth, set on the images and
-as a view override), so equal colours mean equal depth across the panels; hovering shows the
-depth in metres. In the merged cloud, all points have their RGB colour; --mark-filled draws the
-filled points in orange instead. Measured and filled points can be toggled separately in the
-Rerun entity tree (cloud/merged/measured, cloud/merged/filled).
 
 --eval adds the error below 3 m as curves over time (AbsRel [%], MAE [cm]). For that, random
 32 px blocks of measured pixels are hidden, filled and compared with the measurement; this
@@ -46,25 +44,18 @@ sys.path = [p for p in sys.path if "conan_cache" not in p]
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-import rerun as rr
-import rerun.blueprint as rrb
-import torch
+import rerun as rr  # noqa: E402
+import rerun.blueprint as rrb  # noqa: E402
+import torch  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from depth_fusion import GradientFusion, fill  # noqa: E402
+from depth_fusion import GradientFusion, fill, flying_pixels, ramp_pixels  # noqa: E402
 from depth_models import MODELS, load_model  # noqa: E402
 
-FUSION_KEYS = ("down", "lam", "mu_near", "mu_far", "far_band", "sigma_edge", "z_ref",
-               "outlier", "iters", "tol")
+FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
+INT_KEYS = ("down", "iters", "mis_win", "edge_grow", "fly_grow", "fly_k")
 FILLED_COLOR = (255, 140, 0)
-DEPTH_PATHS = ("image/sensor", "image/model", "image/merged/depth")
-
-
-def depth_style(max_depth):
-    """One colour scale for every depth panel: turbo over [0, max_depth]."""
-    return rr.DepthImage.from_fields(colormap="turbo", depth_range=(0.0, max_depth))
-
-
+REMOVED_COLOR = (255, 0, 255)
 NEAR_M = 3.0
 
 
@@ -136,6 +127,18 @@ def live_frames(a):
 
 # ---------------------------------------------------------------- display
 
+def removed_mask(pred, fill_kw):
+    """The pixels fill() removes from the model depth (same parameters, same functions)."""
+    core = fill_kw.get("fly_core", 0.04)
+    rm = torch.zeros_like(pred, dtype=torch.bool)
+    if core > 0:
+        rm |= ramp_pixels(pred, core, int(fill_kw.get("fly_grow", 3)), fill_kw.get("fly_margin", 0.03))
+    if fill_kw.get("fly_k", 0) > 0:
+        rm |= flying_pixels(pred, int(fill_kw["fly_k"]), fill_kw.get("fly_rtol", 0.02),
+                            fill_kw.get("fly_frac", 0.5))[1]
+    return rm
+
+
 def holdout_error(depth, d_t, pred, fusion_kw, fill_kw, log_s, rng):
     """AbsRel [%] and MAE [cm] below NEAR_M on hidden 32 px blocks of measured pixels, or None."""
     H, W = depth.shape
@@ -151,26 +154,32 @@ def holdout_error(depth, d_t, pred, fusion_kw, fill_kw, log_s, rng):
     return 100 * float((err / depth[m]).mean()), 100 * float(err.mean())
 
 
-def blueprint(evaluate, max_depth):
-    # the depth panels get the same colour scale as an override, so the viewer never auto-ranges
-    style = {p: depth_style(max_depth) for p in DEPTH_PATHS}
-    image = lambda path, name: rrb.Spatial2DView(origin=path, name=name, overrides=style)
-    # same start view for all clouds: slightly behind and above the camera, looking forward
+def blueprint(model_name, evaluate, scenes=False):
+    image = lambda path, name: rrb.Spatial2DView(origin=path, name=name)
+    # same start view for all clouds: slightly beside and above the camera, looking forward.
     # orbital: left drag rotates around the target, right drag pans, scroll zooms, double click
     # on a point centres it
-    eye = rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=(0.0, -1.0, -1.5),
-                            look_target=(0.0, 0.0, 3.0), eye_up=(0.0, -1.0, 0.0))
+    eye = rrb.EyeControls3D(kind=rrb.Eye3DKind.Orbital, position=(1.2, -1.2, -0.8),
+                            look_target=(0.0, 0.0, 2.0), eye_up=(0.0, -1.0, 0.0))
     cloud = lambda path, name: rrb.Spatial3DView(origin="cloud", contents=path, name=name, eye_controls=eye)
-    rows = [rrb.Horizontal(image("image/rgb", "RGB"), image("image/sensor", "Sensor"),
-                           image("image/model", "Model"), image("image/merged", "Merged")),
-            rrb.Horizontal(cloud("cloud/sensor/**", "Sensor 3D"), cloud("cloud/model/**", "Model 3D"),
-                           cloud("cloud/merged/**", "Merged 3D"))]
+    rows = [rrb.Horizontal(image("image/rgb", "1 RGB"), image("image/sensor", "Sensor depth"),
+                           image("image/model", f"2 {model_name} + filter (magenta = removed)"),
+                           image("image/merged", "3 Merged")),
+            rrb.Horizontal(cloud("cloud/sensor/**", "Depth only (sensor)"),
+                           cloud("cloud/model/**", f"RGB only ({model_name} + filter)"),
+                           cloud("cloud/merged/**", "Merged (filled orange)"),
+                           cloud("cloud/merged_rgb/**", "Merged (all in RGB)"))]
     shares = [1, 2]
     if evaluate:
         rows.append(rrb.Horizontal(rrb.TimeSeriesView(origin="error/absrel", name="AbsRel < 3 m [%]"),
                                    rrb.TimeSeriesView(origin="error/mae", name="MAE < 3 m [cm]")))
         shares = [1, 2, 0.7]
-    return rrb.Blueprint(rrb.Vertical(*rows, row_shares=shares), collapse_panels=True)
+    return rrb.Blueprint(rrb.Vertical(*rows, row_shares=shares),
+                         # with several scenes the left panel stays open: its recording list is
+                         # where the scene is chosen
+                         rrb.BlueprintPanel(state="expanded" if scenes else "collapsed"),
+                         rrb.SelectionPanel(state="collapsed"),
+                         rrb.TimePanel(state="expanded"))
 
 
 def backproject(depth, rgb, fx, fy, cx, cy, stride, max_depth):
@@ -183,50 +192,36 @@ def backproject(depth, rgb, fx, fy, cx, cy, stride, max_depth):
     return pts, rgb[::stride, ::stride][m]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="moge", choices=MODELS)
-    ap.add_argument("--num-tokens", type=int, default=600, help="MoGe only")
-    ap.add_argument("--per-frame", action="store_true", help="Depth Pro 2 only: every image on its own instead of streaming")
-    ap.add_argument("--window", type=int, default=4, help="Depth Pro 2 streaming: frames attended (incl. current)")
-    ap.add_argument("--set", nargs="*", default=[], help="parameters, e.g. edge_jump=0.02 edge_grow=4 down=4")
-    ap.add_argument("--frames", help="offline: play a frames.npz instead of ROS")
-    ap.add_argument("--eval", action="store_true", help="error below 3 m on hidden blocks (costs a second fill)")
-    ap.add_argument("--stride", type=int, default=1, help="every n-th pixel in the point clouds")
-    ap.add_argument("--max-depth", type=float, default=10.0, help="[m] range of colours and clouds")
-    ap.add_argument("--mark-filled", action="store_true", help="draw filled points orange instead of RGB")
-    ap.add_argument("--color", default="/camera/color/image_raw")
-    ap.add_argument("--depth", default="/camera/depth/image_raw")
-    ap.add_argument("--info", default="/camera/color/camera_info")
-    ap.add_argument("--memory-limit", default="8GB", help="data kept by the server; oldest frames dropped beyond")
-    a = ap.parse_args()
-
-    params = {k: float(v) for k, v in (kv.split("=", 1) for kv in a.set)}
-    fusion_kw = {k: (int(v) if k in ("down", "iters") else v) for k, v in params.items() if k in FUSION_KEYS}
-    fill_kw = {k: (int(v) if k == "edge_grow" else v) for k, v in params.items() if k not in FUSION_KEYS}
-
-    print(f"Loading {a.model} ...")
-    model = load_model(a.model, a.num_tokens, stream=not a.per_frame, window=a.window)
-    # no local window: serve the data and the web viewer in the local network. The server keeps
-    # at most --memory-limit and drops the oldest frames beyond that, so logging never blocks.
-    rr.init("depth_completion_viewer")
+def open_recording(name, a, first, model_name, scenes=False):
+    """One recording (= one scene in the recording list). The first one starts the gRPC server
+    and the web viewer, the others connect to it."""
+    rec = rr.RecordingStream("depth_completion_viewer", recording_id=name)
     host = socket.gethostname()
-    # the browser loads the page from :9090 and the data from :9876; allow that origin (CORS),
-    # by hostname or by IP
-    rr.serve_grpc(grpc_port=9876, server_memory_limit=a.memory_limit, cors_allow_origin=["http://*:9090"])
-    rr.serve_web_viewer(web_port=9090, open_browser=False, connect_to=f"rerun+http://{host}:9876/proxy")
-    print(f"Rerun web viewer: http://{host}:9090/?url=rerun%2Bhttp://{host}:9876/proxy", flush=True)
-    rr.send_blueprint(blueprint(a.eval, a.max_depth))
-    rr.log("cloud", rr.ViewCoordinates.RDF, static=True)
-    # Overlay on the merged depth: class 0 fully transparent, so only discarded pixels are drawn
-    # (opaque magenta) and the turbo colours of the depth below stay unchanged.
-    rr.log("image/merged/discarded",
-           rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
-                                 rr.AnnotationInfo(1, "discarded", (255, 0, 255, 255))]),
-           static=True)
+    if first:
+        # no local window: serve the data and the web viewer in the local network. The server
+        # keeps at most --memory-limit and drops the oldest frames beyond that, so logging never
+        # blocks. The browser loads the page from :9090 and the data from :9876; allow that
+        # origin (CORS), by hostname or by IP.
+        rec.serve_grpc(grpc_port=9876, server_memory_limit=a.memory_limit, cors_allow_origin=["http://*:9090"])
+        rr.serve_web_viewer(web_port=9090, open_browser=False, connect_to=f"rerun+http://{host}:9876/proxy")
+        print(f"Rerun web viewer: http://{host}:9090/?url=rerun%2Bhttp://{host}:9876/proxy", flush=True)
+    else:
+        rec.connect_grpc("rerun+http://127.0.0.1:9876/proxy")
+    rr.send_recording_name(name, recording=rec)
+    rec.send_blueprint(blueprint(model_name, a.eval, scenes), make_active=True, make_default=True)
+    rec.log("cloud", rr.ViewCoordinates.RDF, static=True)
+    # overlay on the model depth: class 0 fully transparent, so only removed pixels are drawn
+    # (opaque magenta) and the turbo colours of the depth below stay unchanged
+    rec.log("image/model/removed",
+            rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
+                                  rr.AnnotationInfo(1, "removed", (*REMOVED_COLOR, 255))]),
+            static=True)
+    return rec
 
+
+def run(rec, frames, model, a, fusion_kw, fill_kw):
     fusion, log_s, rng, err = GradientFusion(**fusion_kw), None, np.random.default_rng(0), None
-    frames = offline_frames(a.frames) if a.frames else live_frames(a)
+    depth_img = lambda d: rr.DepthImage(d, meter=1.0, colormap="turbo", depth_range=(0.0, a.max_depth))
     n, last = 0, time.perf_counter()
     for i, (rgb, depth, fx, fy, cx, cy) in enumerate(frames):
         fov_x = math.degrees(2 * math.atan(rgb.shape[1] / (2 * fx)))
@@ -234,40 +229,81 @@ def main():
         d_t = torch.from_numpy(depth).to(model.dev)
         filled, log_s = fill(d_t, pred, fusion, log_s, **fill_kw)
         filled = filled.cpu().numpy()
+        removed = removed_mask(pred, fill_kw).cpu().numpy()
         est = pred.cpu().numpy() * math.exp(log_s)
         est = np.where(np.isfinite(est), est, 0).astype(np.float32)   # model x global scale
         measured = depth > 0
-        discarded = ~measured & (filled <= 0) & (est > 0)
 
-        rr.set_time("frame", sequence=i)
-        depth_img = lambda d: rr.DepthImage(d, meter=1.0, colormap="turbo", depth_range=(0.0, a.max_depth))
-        rr.log("image/rgb", rr.Image(rgb))
-        rr.log("image/sensor", depth_img(depth))
-        rr.log("image/model", depth_img(est))
-        rr.log("image/merged/depth", depth_img(filled))
-        rr.log("image/merged/discarded", rr.SegmentationImage(discarded.astype(np.uint8), opacity=1.0, draw_order=1.0))
+        rec.set_time("frame", sequence=i)
+        rec.log("image/rgb", rr.Image(rgb))
+        rec.log("image/sensor", depth_img(depth))
+        rec.log("image/model", depth_img(np.where(removed, 0, est).astype(np.float32)))
+        rec.log("image/model/removed", rr.SegmentationImage(removed.astype(np.uint8), opacity=1.0, draw_order=1.0))
+        rec.log("image/merged", depth_img(filled))
 
         bp = lambda d: backproject(d, rgb, fx, fy, cx, cy, a.stride, a.max_depth)
-        for name, d in (("sensor", depth), ("model", est), ("merged/measured", np.where(measured, filled, 0))):
-            pts, col = bp(d)
-            rr.log(f"cloud/{name}", rr.Points3D(pts, colors=col, radii=-1.5))
-        pts, col = bp(np.where(measured, 0, filled))
-        rr.log("cloud/merged/filled", rr.Points3D(pts, colors=FILLED_COLOR if a.mark_filled else col, radii=-1.5))
+        points = lambda d, col=None: (lambda p, c: rr.Points3D(p, colors=c if col is None else col, radii=-1.5))(*bp(d))
+        rec.log("cloud/sensor", points(depth))
+        rec.log("cloud/model/kept", points(np.where(removed, 0, est)))
+        rec.log("cloud/model/removed", points(np.where(removed, est, 0), REMOVED_COLOR))
+        rec.log("cloud/merged/measured", points(np.where(measured, filled, 0)))
+        rec.log("cloud/merged/filled", points(np.where(measured, 0, filled), FILLED_COLOR))
+        rec.log("cloud/merged_rgb", points(filled))
 
         if a.eval:
             e = holdout_error(depth, d_t, pred, fusion_kw, fill_kw, log_s, rng)
             if e:
                 err = e
-                rr.log("error/absrel", rr.Scalars(e[0]))
-                rr.log("error/mae", rr.Scalars(e[1]))
+                rec.log("error/absrel", rr.Scalars(e[0]))
+                rec.log("error/mae", rr.Scalars(e[1]))
 
         n += 1
         now = time.perf_counter()
         if now - last >= 2.0:
             print(f"{n / (now - last):5.1f} Hz | global scale {math.exp(log_s):.3f} | "
-                  f"holes {100 * (~measured).mean():.0f} % | discarded {100 * discarded.mean():.1f} %"
+                  f"holes {100 * (~measured).mean():.0f} % | removed {100 * removed.mean():.1f} %"
                   + (f" | error <3 m {err[0]:.2f} % / {err[1]:.1f} cm" if err else ""), flush=True)
             n, last = 0, now
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model", default="depthpro2-l", choices=MODELS)
+    ap.add_argument("--num-tokens", type=int, default=2400, help="MoGe only")
+    ap.add_argument("--stream", action="store_true", help="Depth Pro 2 only: streaming mode instead of every image on its own")
+    ap.add_argument("--window", type=int, default=4, help="Depth Pro 2 streaming: frames attended (incl. current)")
+    ap.add_argument("--set", nargs="*", default=[], help="parameters, e.g. fly_core=0.04 fly_grow=3 fly_margin=0.03 down=4")
+    ap.add_argument("--frames", nargs="+", help="offline: play frames.npz files (one scene each) instead of ROS")
+    ap.add_argument("--eval", action="store_true", help="error below 3 m on hidden blocks (costs a second fill)")
+    ap.add_argument("--stride", type=int, default=1, help="every n-th pixel in the point clouds")
+    ap.add_argument("--max-depth", type=float, default=10.0, help="[m] range of colours and clouds")
+    ap.add_argument("--color", default="/camera/color/image_raw")
+    ap.add_argument("--depth", default="/camera/depth/image_raw")
+    ap.add_argument("--info", default="/camera/color/camera_info")
+    ap.add_argument("--memory-limit", default="8GB", help="data kept by the server; oldest frames dropped beyond")
+    a = ap.parse_args()
+
+    params = {k: float(v) for k, v in (kv.split("=", 1) for kv in a.set)}
+    params = {k: (int(v) if k in INT_KEYS else v) for k, v in params.items()}
+    fusion_kw = {k: v for k, v in params.items() if k in FUSION_KEYS}
+    fill_kw = {k: v for k, v in params.items() if k not in FUSION_KEYS}
+
+    print(f"Loading {a.model} ...")
+    model = load_model(a.model, a.num_tokens, stream=a.stream, window=a.window)
+    if a.frames:
+        for k, path in enumerate(a.frames):
+            name = os.path.splitext(os.path.basename(path))[0]
+            print(f"Scene {name}")
+            rec = open_recording(name, a, k == 0, a.model, len(a.frames) > 1)
+            run(rec, offline_frames(path), model, a, fusion_kw, fill_kw)
+            rec.flush()
+            if getattr(model, "reset", None):
+                model.reset()                       # streaming models: no context across scenes
+        print("All scenes logged; the server keeps running (Ctrl+C to quit).", flush=True)
+        while True:
+            time.sleep(1)
+    else:
+        run(open_recording("live", a, True, a.model), live_frames(a), model, a, fusion_kw, fill_kw)
 
 
 if __name__ == "__main__":
