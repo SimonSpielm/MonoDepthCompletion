@@ -69,8 +69,11 @@ class ColorByStamp:
             self._cache.registerCallback(on_arrival)
 
     def get(self, stamp):
-        msg = self._cache.getElemAfterTime(Time.from_msg(stamp))   # first image with stamp >= t
-        return msg if msg is not None and same_stamp(msg.header.stamp, stamp) else None
+        # exact match over the whole buffer; also correct after the stamps jumped back (bag loop),
+        # when the buffer still holds images of the previous pass with newer stamps
+        t = Time.from_msg(stamp)
+        msgs = self._cache.getInterval(t, t)
+        return msgs[-1] if msgs else None
 
 
 class StageMonitor:

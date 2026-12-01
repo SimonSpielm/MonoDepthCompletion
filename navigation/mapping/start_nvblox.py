@@ -12,6 +12,10 @@ this runs, DDS keeps only the newest depth image. camera_info comes latched from
 colour image for the point colours comes directly from the bridge and is looked up by the stamp
 of the integrated depth (ColorByStamp); without it the points are grey. The LN reset service is
 polled at every frame, so it is only served while frames arrive.
+
+Rosbag loop: when the stamps jump back by more than JUMP_BACK_S (a looped or restarted bag),
+the TF buffer and the map are cleared. Otherwise the buffer keeps the newest stamps of the
+previous pass and rejects every older pose (TF_OLD_DATA), and no frame is integrated any more.
 """
 import time
 
@@ -33,11 +37,14 @@ from cv_bridge import CvBridge
 from robotutils.geom.se3 import pose2tf
 
 from navigation.mapping.pipeline_io import (COLOR_TOPIC, FILTERED_DEPTH_TOPIC, INFO_TOPIC, ColorByStamp,
-                                            StageMonitor, qos_latched, qos_trigger)
+                                            StageMonitor, qos_latched, qos_trigger, stamp_sec)
 
 from nvblox_torch.mapper import Mapper, QueryType
 from nvblox_torch.projective_integrator_types import ProjectiveIntegratorType
 from nvblox_torch.sensor import Sensor
+
+JUMP_BACK_S = 1.0    # stamps older than the last one by more than this: bag looped or restarted
+
 
 def make_local_offsets(half_xy: float, z_min: float, z_max: float, vs: float):
     """
@@ -224,6 +231,9 @@ class TsdfOccupiedColoredPointCloud(Node):
         self.monitor.received()
         if self.sensor is None or msg.header.stamp == self.last_stamp:
             return
+        if self.last_stamp is not None and \
+                stamp_sec(msg.header.stamp) < stamp_sec(self.last_stamp) - JUMP_BACK_S:
+            self.restart()
         T_wc = self.lookup_T_global_cam(msg.header.stamp)
         if T_wc is None:
             self.monitor.count("no_tf")
@@ -260,6 +270,13 @@ class TsdfOccupiedColoredPointCloud(Node):
         if vm.any():
             colors[vm] = rgb_img[v[valid].numpy(), u[valid].numpy()]
         return colors
+
+    def restart(self):
+        """Stamps jumped back (rosbag loop): forget the poses and the map of the previous pass."""
+        self.tf_buffer.clear()
+        self.mapper.clear(mapper_id=0)
+        self.last_stamp = self.last_T_wc = None
+        self.get_logger().info("stamps jumped back (rosbag loop?): TF buffer and map cleared")
 
     def _svc_reset_map(self, svc, req, resp):
         try:
