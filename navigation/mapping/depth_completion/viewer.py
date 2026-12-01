@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Viewer for the depth completion, in one Rerun window:
+Viewer for the depth completion, in the Rerun web viewer (no local window):
 
     top:     RGB | sensor depth | model depth | merged depth
     bottom:  3D point cloud of the sensor | of the model | of the merged depth
@@ -14,18 +14,19 @@ the code of the ROS node (depth_models.py + depth_fusion.fill), only with a disp
     python navigation/mapping/depth_completion/viewer.py --set edge_jump=0           # edge filter off
     python navigation/mapping/depth_completion/viewer.py --eval        # + error below 3 m over time
 
+The script serves the data (gRPC, port 9876) and the web viewer (port 9090) on all interfaces
+and prints the link; open it in a browser on any machine in the local network.
+
 Live mode subscribes the raw bridge topics (--color, --depth, --info). Offline mode plays a
-frames.npz (bench/bag_to_frames.py makes one from a rosbag). --save f.rrd writes a recording
-instead of opening the window (open it later with `rerun f.rrd`).
+frames.npz.
 
 Model depth = model prediction times the global scale. Merged depth = measurement where the
 sensor measured, filled holes elsewhere; pixels discarded by the edge filter are magenta. All
 three depth images use the same colour scale (turbo, 0 m to --max-depth, set on the images and
 as a view override), so equal colours mean equal depth across the panels; hovering shows the
-depth in metres. In
-the merged cloud, all points have their RGB colour; --mark-filled draws the filled points in
-orange instead. Measured and filled points can be toggled separately in the Rerun entity tree
-(cloud/merged/measured, cloud/merged/filled).
+depth in metres. In the merged cloud, all points have their RGB colour; --mark-filled draws the
+filled points in orange instead. Measured and filled points can be toggled separately in the
+Rerun entity tree (cloud/merged/measured, cloud/merged/filled).
 
 --eval adds the error below 3 m as curves over time (AbsRel [%], MAE [cm]). For that, random
 32 px blocks of measured pixels are hidden, filled and compared with the measurement; this
@@ -34,12 +35,17 @@ costs a second fill per frame.
 import argparse
 import math
 import os
+import socket
 import sys
 import threading
 import time
 
-import cv2
-import numpy as np
+# The LN/cissy environment prepends a Conan cache whose numpy 1.26.4 shadows this env's
+# numpy 2.x; pyarrow (rerun) needs >= 2.0. Same filter as depth_completion_node.py.
+sys.path = [p for p in sys.path if "conan_cache" not in p]
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 import rerun as rr
 import rerun.blueprint as rrb
 import torch
@@ -57,6 +63,8 @@ DEPTH_PATHS = ("image/sensor", "image/model", "image/merged/depth")
 def depth_style(max_depth):
     """One colour scale for every depth panel: turbo over [0, max_depth]."""
     return rr.DepthImage.from_fields(colormap="turbo", depth_range=(0.0, max_depth))
+
+
 NEAR_M = 3.0
 
 
@@ -180,10 +188,9 @@ def main():
     ap.add_argument("--window", type=int, default=4, help="Depth Pro 2 streaming: frames attended (incl. current)")
     ap.add_argument("--set", nargs="*", default=[], help="parameters, e.g. edge_jump=0.02 edge_grow=4 down=4")
     ap.add_argument("--frames", help="offline: play a frames.npz instead of ROS")
-    ap.add_argument("--save", help="write a .rrd recording instead of opening the viewer")
     ap.add_argument("--eval", action="store_true", help="error below 3 m on hidden blocks (costs a second fill)")
-    ap.add_argument("--stride", type=int, default=3, help="every n-th pixel in the point clouds")
-    ap.add_argument("--max-depth", type=float, default=8.0, help="[m] range of colours and clouds")
+    ap.add_argument("--stride", type=int, default=1, help="every n-th pixel in the point clouds")
+    ap.add_argument("--max-depth", type=float, default=10.0, help="[m] range of colours and clouds")
     ap.add_argument("--mark-filled", action="store_true", help="draw filled points orange instead of RGB")
     ap.add_argument("--color", default="/camera/color/image_raw")
     ap.add_argument("--depth", default="/camera/depth/image_raw")
@@ -196,15 +203,20 @@ def main():
 
     print(f"Loading {a.model} ...")
     model = load_model(a.model, a.num_tokens, stream=not a.per_frame, window=a.window)
-    rr.init("depth_completion_viewer", spawn=a.save is None)
-    if a.save:
-        rr.save(a.save)
+    # no local window: serve the data and the web viewer in the local network. The server keeps
+    # at most 2 GB and drops the oldest frames beyond that, so logging never blocks.
+    rr.init("depth_completion_viewer")
+    host = socket.gethostname()
+    rr.serve_grpc(grpc_port=9876, server_memory_limit="2GB")
+    rr.serve_web_viewer(web_port=9090, open_browser=False, connect_to=f"rerun+http://{host}:9876/proxy")
+    print(f"Rerun web viewer: http://{host}:9090/?url=rerun%2Bhttp://{host}:9876/proxy", flush=True)
     rr.send_blueprint(blueprint(a.eval, a.max_depth))
     rr.log("cloud", rr.ViewCoordinates.RDF, static=True)
     # Overlay on the merged depth: class 0 fully transparent, so only discarded pixels are drawn
     # (opaque magenta) and the turbo colours of the depth below stay unchanged.
-    rr.log("image/merged/discarded", rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
-                                                           rr.AnnotationInfo(1, "discarded", (255, 0, 255))]),
+    rr.log("image/merged/discarded",
+           rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
+                                 rr.AnnotationInfo(1, "discarded", (255, 0, 255, 255))]),
            static=True)
 
     fusion, log_s, rng, err = GradientFusion(**fusion_kw), None, np.random.default_rng(0), None

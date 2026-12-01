@@ -303,3 +303,7 @@ completion: in 14.2 Hz | out 8.1 Hz | latency 180 ms | convert 0.6 | model 53.0 
 ```bash
 python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 600
 ```
+
+The viewer opens no window: it serves the web viewer in the local network (ports 9876 and
+9090) and prints the link, e.g. `http://rmc-lx0481:9090/?url=rerun%2Bhttp://rmc-lx0481:9876/proxy`.
+Open it in a browser on any machine in the network.
