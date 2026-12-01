@@ -26,9 +26,12 @@ Pipeline (details in README.md and depth_fusion.py):
    background); removed pixels are not filled.
 2. Global scale: median(measurement / model), smoothed over time.
 3. Gradient fusion: correction field c (log D = log M + c) that matches the measurements, is
-   smooth along surfaces (the model provides the shape), does not act across edges and decays
-   to 0 behind the measured range. Solved with preconditioned CG on the GPU. Measured pixels
-   are never changed.
+   smooth along surfaces (the model provides the shape) and does not act across edges. Solved
+   with preconditioned CG on the GPU. Measured pixels are never changed.
+
+The model stream (Depth Pro 2), the warm start of the fusion and the smoothed global scale carry
+over from frame to frame. When the stamps jump back by more than JUMP_BACK_S (a looped or
+restarted rosbag), all three are reset, so the new pass starts without the old scene.
 
 Usage (conda env with torch and the model package, ROS sourced):
     python navigation/mapping/depth_completion/depth_completion_node.py
@@ -57,14 +60,15 @@ from sensor_msgs.msg import CameraInfo, Image
 #   moge     600:  34 ms, 1.39 %, gross 1.1 %
 #   moge3-l 2400:  ~167 ms (refinement 3 steps), 1.75 %, gross 1.4 %, ~6 Hz
 #   moge2-b  600:  28 ms, 1.98 %, gross 3.7 %  | moge2-s 600: 24 ms, 2.55 %, gross 5.1 %
-#   depthpro2-b stream 4: 52 ms, 1.56 %, steadier (flicker 0.9 vs 1.2 %), research licence
+#   depthpro2-b stream 4: 52 ms, 1.56 %, steadier (flicker 0.9 vs 1.2 %), research licence  <- set here
 #   depthpro2-l per frame: thinnest edges of all models, with the flying-pixel filter
-#                large holes 3.1 %, bleeding at edges 10 % (bench, 4 recordings, Mac)  <- set here;
+#                large holes 3.1 %, bleeding at edges 10 % (bench, 4 recordings, Mac);
 #                runtime on the A6000 not measured yet
-MODEL = "depthpro2-l"
+MODEL = "depthpro2-b"
 NUM_TOKENS = 2400     # MoGe only
-STREAM = False        # Depth Pro 2 only: streaming mode (attends to previous frames, steadier)
+STREAM = True         # Depth Pro 2 only: streaming mode (attends to previous frames, steadier)
 STREAM_WINDOW = 4     # frames attended incl. the current one (M4 Pro, S: 4 -> 184 ms, 16 -> 312 ms; 16 adds gross errors)
+JUMP_BACK_S = 1.0     # stamps older than the last one by more than this: bag looped or restarted
 
 
 # algorithm (ROS-free, also used by the offline benchmark) and the shared pipeline rules
@@ -74,7 +78,7 @@ sys.path.insert(0, os.path.dirname(_HERE))
 from depth_fusion import GradientFusion, fill  # noqa: E402
 from depth_models import load_model  # noqa: E402
 from pipeline_io import (COLOR_TOPIC, COMPLETED_DEPTH_TOPIC, DEPTH_TOPIC, INFO_TOPIC,  # noqa: E402
-                         StageMonitor, qos_buffer, qos_latched, qos_trigger, same_stamp)
+                         StageMonitor, qos_buffer, qos_latched, qos_trigger, same_stamp, stamp_sec)
 
 # ---------------------------------------------------------------- ROS
 
@@ -113,6 +117,7 @@ class DepthCompletion(Node):
         self.rgb_msg = None                  # last colour image
         self.depth_msg = None                # last depth image not processed yet
         self.info_msg = None                 # static, only for the focal length
+        self.last_stamp = None               # stamp of the last processed frame
         self.monitor = StageMonitor(self.get_logger().info, "completion")
 
         self.create_subscription(Image, DEPTH_TOPIC, self.on_depth, qos_trigger())
@@ -137,7 +142,19 @@ class DepthCompletion(Node):
         if d is None or c is None or self.info_msg is None or not same_stamp(d.header.stamp, c.header.stamp):
             return
         self.depth_msg = None
+        t = stamp_sec(d.header.stamp)
+        if self.last_stamp is not None and t < self.last_stamp - JUMP_BACK_S:
+            self.restart()
+        self.last_stamp = t
         self.process(c, d)
+
+    def restart(self):
+        """Stamps jumped back (rosbag looped or restarted): forget the previous frames."""
+        if hasattr(self.model, "reset"):
+            self.model.reset()                       # Depth Pro 2 streaming context
+        self.fusion = GradientFusion()               # warm start of the correction field
+        self.log_s = None                            # smoothed global scale
+        self.get_logger().info("stamps jumped back (bag loop?): model stream and fusion reset")
 
     def process(self, color_msg, depth_msg):
         sync = {"cuda": torch.cuda.synchronize, "mps": torch.mps.synchronize}.get(self.model.dev.type, lambda: None)

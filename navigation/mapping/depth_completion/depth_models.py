@@ -125,6 +125,10 @@ class DepthPro2:
         self.dev = next(self.model.parameters()).device
         self.use_stream, self.window, self.stream = stream, window, None
 
+    def reset(self):
+        """Start a new stream (new scene or camera): forget the previous frames."""
+        self.stream = None
+
     @torch.inference_mode()
     def __call__(self, rgb, fov_x):
         f_px = None if fov_x is None else 0.5 * rgb.shape[1] / math.tan(math.radians(fov_x) / 2)

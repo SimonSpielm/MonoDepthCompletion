@@ -140,8 +140,8 @@ not perfectly.
 | `moge2-l-normal` | MoGe-2 vitl-normal | `moge` | like `moge`, with an additional normal head |
 | `moge3-l` | MoGe-3 vitl | `moge` | refinement only with CUDA, otherwise base network only |
 | `depthpro2-s` | Apple Depth Pro 2 S | `depth_pro_2` | weights for research use only |
-| `depthpro2-b` | Apple Depth Pro 2 B | `depth_pro_2` | weights for research use only |
-| **`depthpro2-l`** | **Apple Depth Pro 2 L** | `depth_pro_2` | **default of the ROS node and the viewer** (single frames): most accurate, thinnest edges; weights for research use only; runtime on the A6000 not measured yet |
+| **`depthpro2-b`** | **Apple Depth Pro 2 B** | `depth_pro_2` | **default of the ROS node and the viewer** (streaming, window 4: 52 ms on the A6000); weights for research use only |
+| `depthpro2-l` | Apple Depth Pro 2 L | `depth_pro_2` | most accurate, thinnest edges; weights for research use only; runtime on the A6000 not measured yet |
 | `depthpro2-h` | Apple Depth Pro 2 H+ | `depth_pro_2` | very large (3.5 GB) |
 
 Runtime and accuracy of the models: [bench/README.md](bench/README.md).
@@ -151,8 +151,8 @@ Settings:
 - **MoGe**: `num_tokens` sets the resolution the network works at. More tokens means slower, but
   not reliably more accurate: on the robot's A6000, MoGe-2 L was more accurate with 600 tokens
   than with 1200 or 2400. The output always has the full image size.
-- **Depth Pro 2**: always works at full resolution. In **streaming mode** (`STREAM = True` in the
-  node, `--stream` in the viewer; off by default) the
+- **Depth Pro 2**: always works at full resolution and runs in **streaming mode** by default
+  (`STREAM = True` in the node; `--per-frame` in the viewer for single images): the
   model also sees the previous images (window `STREAM_WINDOW`, default 4 including the current
   one) and becomes steadier over time. This costs time; on the M4 Pro, Depth Pro 2 S needs
   184 ms instead of 134 ms per image, 312 ms with window 16. In return, streaming halves the
@@ -163,7 +163,7 @@ Settings:
   comparable numbers the offline benchmark uses single frames by default (streaming with
   `--stream`).
 - **Selection**: at the top of the ROS node `MODEL`, `NUM_TOKENS`, `STREAM`, `STREAM_WINDOW`; in
-  the viewer `--model`, `--num-tokens`, `--stream`, `--window`.
+  the viewer `--model`, `--num-tokens`, `--per-frame`, `--window`.
 
 Pixels the model itself marks as invalid (e.g. sky) or that are farther than 50 m get `inf` and
 are not filled.
@@ -311,7 +311,7 @@ completion: in 14.2 Hz | out 8.1 Hz | latency 180 ms | convert 0.6 | model 53.0 
 | `depth_models.py` | models, `load_model(name)` |
 | `depth_fusion.py` | `fill` (steps 0–2), `ramp_pixels`, `global_scale`, `GradientFusion`, `flying_pixels`, `jump_edges` |
 | `depth_completion_node.py` | ROS node (step 3 of the pipeline) |
-| `viewer.py` | Rerun web viewer with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth. Bottom, in 3D: sensor only, model only, merged (filled points orange), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
+| `viewer.py` | Rerun viewer (local window, or `--web` for the web viewer in the network) with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth. Bottom, in 3D: sensor only, model only, merged (filled points orange), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
 | `bench/` | offline benchmark without ROS, with its own documentation and all results: [bench/README.md](bench/README.md) |
 
 ```bash
@@ -322,6 +322,6 @@ python navigation/mapping/depth_completion/viewer.py
 python navigation/mapping/depth_completion/viewer.py --frames rosbags/frames/octomap.npz rosbags/frames/rosbag.npz
 ```
 
-The viewer opens no window: it serves the web viewer in the local network (ports 9876 and
-9090) and prints the link, e.g. `http://rmc-lx0481:9090/?url=rerun%2Bhttp://rmc-lx0481:9876/proxy`.
+By default the viewer opens the standard Rerun window. With `--web` it opens no window but serves
+the web viewer in the local network (ports 9876 and 9090) and prints the link, e.g. `http://rmc-lx0481:9090/?url=rerun%2Bhttp://rmc-lx0481:9876/proxy`.
 Open it in a browser on any machine in the network.

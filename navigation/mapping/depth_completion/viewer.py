@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Viewer for the depth completion, in the Rerun web viewer (no local window). It shows the three
-steps of the node side by side:
+Viewer for the depth completion in Rerun: a local Rerun window by default, or with --web the
+Rerun web viewer in the local network. It shows the three steps of the node side by side:
 
     top:     RGB | sensor depth | model depth + flying-pixel filter | merged depth
     bottom:  3D: sensor only | model only | merged (filled orange) | merged (all in RGB)
@@ -15,6 +15,7 @@ the 3D views can be rotated (left drag), panned (right drag) and zoomed (scroll)
 Runs exactly the code of the ROS node (depth_models.py + depth_fusion.fill), only with a display.
 
     python navigation/mapping/depth_completion/viewer.py                         # live, ROS 2
+    python navigation/mapping/depth_completion/viewer.py --web                   # web viewer
     python navigation/mapping/depth_completion/viewer.py --frames a.npz b.npz    # offline, no ROS
     python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 2400
     python navigation/mapping/depth_completion/viewer.py --set fly_core=0        # filter off
@@ -23,8 +24,12 @@ Runs exactly the code of the ROS node (depth_models.py + depth_fusion.fill), onl
 Offline, every frames.npz becomes its own recording; choose the scene in the recording list at
 the top left. Live mode subscribes the raw bridge topics (--color, --depth, --info).
 
-The script serves the data (gRPC, port 9876) and the web viewer (port 9090) on all interfaces
-and prints the link; open it in a browser on any machine in the local network.
+Default model: Depth Pro 2 B in streaming mode (as the node); --per-frame for single images.
+
+By default the script spawns the standard Rerun viewer (a local window). With --web it opens no
+window but serves the data (gRPC, port 9876) and the web viewer (port 9090) on all interfaces and
+prints the link; open it in a browser on any machine in the local network (e.g. when the script
+runs on the robot PC).
 
 --eval adds the error below 3 m as curves over time (AbsRel [%], MAE [cm]). For that, random
 32 px blocks of measured pixels are hidden, filled and compared with the measurement; this
@@ -193,11 +198,14 @@ def backproject(depth, rgb, fx, fy, cx, cy, stride, max_depth):
 
 
 def open_recording(name, a, first, model_name, scenes=False):
-    """One recording (= one scene in the recording list). The first one starts the gRPC server
-    and the web viewer, the others connect to it."""
+    """One recording (= one scene in the recording list). The first one starts the viewer (local
+    window, or with --web the gRPC server and the web viewer), the others connect to it."""
     rec = rr.RecordingStream("depth_completion_viewer", recording_id=name)
     host = socket.gethostname()
-    if first:
+    if first and not a.web:
+        # standard Rerun viewer, a local window; it keeps at most --memory-limit
+        rec.spawn(memory_limit=a.memory_limit)
+    elif first:
         # no local window: serve the data and the web viewer in the local network. The server
         # keeps at most --memory-limit and drops the oldest frames beyond that, so logging never
         # blocks. The browser loads the page from :9090 and the data from :9876; allow that
@@ -268,9 +276,9 @@ def run(rec, frames, model, a, fusion_kw, fill_kw):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="depthpro2-l", choices=MODELS)
+    ap.add_argument("--model", default="depthpro2-b", choices=MODELS)
     ap.add_argument("--num-tokens", type=int, default=2400, help="MoGe only")
-    ap.add_argument("--stream", action="store_true", help="Depth Pro 2 only: streaming mode instead of every image on its own")
+    ap.add_argument("--per-frame", action="store_true", help="Depth Pro 2 only: every image on its own instead of streaming")
     ap.add_argument("--window", type=int, default=4, help="Depth Pro 2 streaming: frames attended (incl. current)")
     ap.add_argument("--set", nargs="*", default=[], help="parameters, e.g. fly_core=0.04 fly_grow=3 fly_margin=0.03 down=4")
     ap.add_argument("--frames", nargs="+", help="offline: play frames.npz files (one scene each) instead of ROS")
@@ -280,7 +288,8 @@ def main():
     ap.add_argument("--color", default="/camera/color/image_raw")
     ap.add_argument("--depth", default="/camera/depth/image_raw")
     ap.add_argument("--info", default="/camera/color/camera_info")
-    ap.add_argument("--memory-limit", default="8GB", help="data kept by the server; oldest frames dropped beyond")
+    ap.add_argument("--web", action="store_true", help="serve the web viewer in the local network instead of a local window")
+    ap.add_argument("--memory-limit", default="8GB", help="data kept by the viewer; oldest frames dropped beyond")
     a = ap.parse_args()
 
     params = {k: float(v) for k, v in (kv.split("=", 1) for kv in a.set)}
@@ -289,7 +298,7 @@ def main():
     fill_kw = {k: v for k, v in params.items() if k not in FUSION_KEYS}
 
     print(f"Loading {a.model} ...")
-    model = load_model(a.model, a.num_tokens, stream=a.stream, window=a.window)
+    model = load_model(a.model, a.num_tokens, stream=not a.per_frame, window=a.window)
     if a.frames:
         for k, path in enumerate(a.frames):
             name = os.path.splitext(os.path.basename(path))[0]
@@ -299,9 +308,11 @@ def main():
             rec.flush()
             if getattr(model, "reset", None):
                 model.reset()                       # streaming models: no context across scenes
-        print("All scenes logged; the server keeps running (Ctrl+C to quit).", flush=True)
-        while True:
-            time.sleep(1)
+        if a.web:                                   # the server lives in this process
+            print("All scenes logged; the server keeps running (Ctrl+C to quit).", flush=True)
+            while True:
+                time.sleep(1)
+        print("All scenes logged.")
     else:
         run(open_recording("live", a, True, a.model), live_frames(a), model, a, fusion_kw, fill_kw)
 

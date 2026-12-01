@@ -39,7 +39,7 @@ ROS 2 topics (exception: the camera input via LN), following the rules in
 |---|---|---|---|---|
 | 1 | `ln_camera_publisher.py` | Reads the Azure Kinect via k4a and publishes RGB, registered depth and K with a timestamp on LN. **Only with a locally connected camera**; on the real system the driver does this. | k4a | LN `camera.perception/*` |
 | 2 | `ln_ros_camera_bridge.py` | LN camera data 1:1 to ROS. `read()` blocks, so no timer: every frame is forwarded at once. `camera_info` is sent once, latched. | LN | `/camera/color/*`, `/camera/depth/image_raw` |
-| 3 | `depth_completion/depth_completion_node.py` | Monocular depth model (MoGe-2/3 or Depth Pro 2, default Depth Pro 2 L) + flying-pixel filter + gradient fusion (CG on the GPU) fill the holes of the sensor depth. Measured pixels stay unchanged. Publishes only the completed depth. | `/camera/depth/image_raw` (trigger), `/camera/color/image_raw`, `camera_info` | `/camera/completed/depth/image_raw` |
+| 3 | `depth_completion/depth_completion_node.py` | Monocular depth model (MoGe-2/3 or Depth Pro 2, default Depth Pro 2 B in streaming mode) + flying-pixel filter + gradient fusion (CG on the GPU) fill the holes of the sensor depth. Measured pixels stay unchanged. Publishes only the completed depth. | `/camera/depth/image_raw` (trigger), `/camera/color/image_raw`, `camera_info` | `/camera/completed/depth/image_raw` |
 | 4 | `camera_frame_filter.py` | TF at the frame stamp, min/max range, flying pixels at depth edges, masks humans (`--mask_humans`) and the robot arm (`--filter_robot`), publishes the filtered depth (+ point cloud). `--depth_source raw` uses the raw depth (without step 3). | `/camera/completed/depth/image_raw` (trigger), colour (`--mask_humans`), `camera_info` | `/tf`, `/camera/filtered/*` |
 | 5 | `start_nvblox.py` | TSDF map from the filtered depth; per frame: integrate, query the occupied voxels around the camera, remove isolated voxels (speckles), publish. LN service `nvblox.reset_map`. | `/camera/filtered/depth/image_raw` (trigger), colour, `camera_info` | `/nvblox/occupied_points_rgb` |
 | 5' | `start_octomap_mapping.py` | Alternative: ROS `octomap_server` on the filtered point cloud. | `/camera/filtered/points` | `/octomap_point_cloud_centers` |
@@ -118,7 +118,9 @@ ros2 bag play <bag> --loop --topics /camera/color/image_raw /camera/depth/image_
 
 - **Loop:** when the stamps jump back (`--loop` or a restarted bag), nvblox clears its TF
   buffer and the map and starts again. Without this the TF buffer keeps the newest stamps of
-  the previous pass and rejects all older poses (`TF_OLD_DATA`).
+  the previous pass and rejects all older poses (`TF_OLD_DATA`). The depth completion resets
+  as well: the Depth Pro 2 stream, the warm start of the fusion and the smoothed global scale
+  start fresh, so the new pass does not see the last frames of the old one.
 - **No `/tf` from the bag:** the bag's `/tf` would publish the same frames as step 4.
 - **No sim time needed:** all stages work with the header stamps. The `latency` of the status
   lines is meaningless for bag data (measured against the wall clock).
@@ -172,8 +174,8 @@ Step 6 is not started; `Arm_Collision_Model` instantiates it.
 
 ## Dev viewer
 
-`depth_completion/viewer.py` shows the three steps of step 3 side by side in the Rerun web
-viewer. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels
+`depth_completion/viewer.py` shows the three steps of step 3 side by side in Rerun (a local
+window, or with `--web` the web viewer in the local network, e.g. when it runs on the robot PC). Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels
 magenta) and merged depth. Bottom, as 3D point clouds (rotatable with the mouse): sensor only,
 model only, merged with the filled points in orange, and merged with all points in RGB. It runs
 exactly the code of step 3 (`depth_models` + `depth_fusion.fill`). It is not part of the
@@ -184,6 +186,10 @@ also shows the error below 3 m as a curve over time.
 
 ```bash
 python navigation/mapping/depth_completion/viewer.py
+```
+
+```bash
+python navigation/mapping/depth_completion/viewer.py --web
 ```
 
 ```bash
