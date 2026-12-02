@@ -28,6 +28,9 @@ Pipeline (details in README.md and depth_fusion.py):
 3. Gradient fusion: correction field c (log D = log M + c) that matches the measurements, is
    smooth along surfaces (the model provides the shape) and does not act across edges. Solved
    with preconditioned CG on the GPU. Measured pixels are never changed.
+4. Seam filter: filled pixels that do not match the measured pixels next to them (layers in
+   front of or behind the measured surface, points between foreground and background) are
+   removed again.
 
 The model stream (Depth Pro 2), the warm start of the fusion and the smoothed global scale carry
 over from frame to frame. When the stamps jump back by more than JUMP_BACK_S (a looped or

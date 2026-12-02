@@ -20,6 +20,7 @@ Ground rules:
 | 0 Flying-pixel filter | removes the soft ramp the model draws across depth edges, which would end up as floating points | `depth_fusion.ramp_pixels` |
 | 1 Global scale | brings the estimate roughly to the scale of the measurement | `depth_fusion.fill` |
 | 2 Gradient fusion | fits the estimate locally to the measurements without destroying its shape | `depth_fusion.GradientFusion` |
+| 3 Seam filter | removes filled pixels that do not fit the measurement next to them (layers in front of or behind the measured surface, points between foreground and background) | `depth_fusion.seam_pixels` |
 
 This is how it works on a single image row: an object at 1.5 m in front of a wall at 3 m, with
 three holes in the measurement (simplified, 80 pixels instead of 1280):
@@ -291,6 +292,34 @@ longer on the GPU (13 ms instead of 1.3 ms).
 | `fly_grow` | 3 px | how far from the core the flat ends of the ramp are searched |
 | `fly_margin` | 0.03 | how clearly a pixel must lie between foreground and background |
 
+### Step 3: seam filter on the filled pixels
+
+Step 0 only sees the model depth. After the fusion, a new kind of floating point appears at the
+seam between measured and filled pixels: model and sensor edges are a few pixels apart, and in
+narrow sensor holes (speckle, shadows next to objects) the fused depth lies a few percent in
+front of or behind the measured surface. In 3D these are orange lines parallel to the surface.
+
+Rule: a filled pixel with measured pixels in its `seam_win` × `seam_win` window must match the
+nearest or the farthest of them within `seam_tol` (relative); otherwise it is removed. In
+addition, the ramp test of step 0 runs once more on the merged depth (filled pixels only).
+The inside of large holes (no measured neighbours) is not touched. Measured pixels are never
+removed.
+
+Benchmark (Depth Pro 2 B, 4 recordings, `--hold-px 128`):
+
+| | large holes AbsRel / cov | edge bleed / cov |
+|---|---|---|
+| without (`seam_tol=0`) | 3.71 % / 98 % | 10.3 % / 87 % |
+| **`seam_tol=0.02`, `seam_win=7`** | **3.28 % / 96 %** | **0.4 % / 43 %** |
+| `seam_tol=0.03` | 3.28 % / 96 % | 0.5 % / 46 % |
+
+The edge band loses about half of its filled pixels: holes instead of floating points.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `seam_tol` | 0.02 | allowed relative deviation from the measured neighbours, 0 = filter off |
+| `seam_win` | 7 px | window in which measured neighbours are searched |
+
 ## ROS node
 
 `depth_completion_node.py` follows the communication rules of the pipeline
@@ -308,9 +337,9 @@ completion: in 14.2 Hz | out 8.1 Hz | latency 180 ms | convert 0.6 | model 53.0 
 | File | Content |
 |---|---|
 | `depth_models.py` | models, `load_model(name)` |
-| `depth_fusion.py` | `fill` (steps 0–2), `ramp_pixels`, `global_scale`, `GradientFusion` |
+| `depth_fusion.py` | `fill` (steps 0–3), `ramp_pixels`, `seam_pixels`, `global_scale`, `GradientFusion` |
 | `depth_completion_node.py` | ROS node (step 3 of the pipeline) |
-| `viewer.py` | Rerun viewer (local window, or `--web` for the web viewer in the network) with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth. Bottom, in 3D: sensor only, model only, merged (filled points orange), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
+| `viewer.py` | Rerun viewer (local window, or `--web` for the web viewer in the network) with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth with the seam filter (removed pixels magenta). Bottom, in 3D: sensor only, model only, merged (filled points orange, removed magenta), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
 | `bench/` | offline benchmark without ROS, with its own documentation and all results: [bench/README.md](bench/README.md) |
 
 ```bash

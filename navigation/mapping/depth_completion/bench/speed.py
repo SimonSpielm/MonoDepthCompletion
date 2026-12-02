@@ -65,7 +65,7 @@ def main():
     fov = float(data["fov_x"][a.index])
     cfg = {**PROD, **parse_kv(a.set, multi=False)}
     fus = {k: cfg[k] for k in FUSION_KEYS if k in cfg}
-    kw = {k: (int(cfg[k]) if k == "fly_grow" else cfg[k]) for k in FILL_KEYS if k in cfg}
+    kw = {k: (int(cfg[k]) if k in ("fly_grow", "seam_win") else cfg[k]) for k in FILL_KEYS if k in cfg}
     d_t = torch.from_numpy(depth).to(dev)
     print(f"device {dev}, image {rgb.shape[1]}x{rgb.shape[0]}, fill: {cfg}")
 

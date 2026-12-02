@@ -11,6 +11,8 @@ Depth completion without ROS: sensor depth with holes + prediction of a monocula
   2. Gradient fusion: correction field c with log D = log M + c that matches the measurements,
      is smooth along surfaces (the model provides the shape) and does not act across edges.
      Preconditioned CG on the GPU.
+  3. Seam filter: filled pixels that do not match the measured pixels next to them are removed
+     (seam_pixels), plus the ramp test once more on the merged depth.
 Measured pixels are never changed. A hole is harmless, a point in mid-air is not.
 
 Used by the ROS node (depth_completion_node.py), the viewer (viewer.py) and the
@@ -206,20 +208,50 @@ class GradientFusion:
         return torch.where(pv, est * torch.exp(c_full), zero)
 
 
+# ---------------------------------------------------------------- 3. seam filter
+
+def seam_pixels(merged, measured, win=7, tol=0.02):
+    """Filled pixels that do not fit the measurement next to them. Returns a mask.
+
+    Where a filled pixel has measured pixels within its win x win window, its depth has to match
+    the nearest or the farthest of them within `tol` (relative). Otherwise it is a layer slightly
+    in front of or behind the measured surface (the fusion did not match the sensor exactly), or
+    it lies between foreground and background. Filled pixels without measured neighbours (the
+    inside of large holes) are not tested here."""
+    lo = _pool(torch.where(measured, merged, torch.full_like(merged, 1e9)), win, "min")
+    hi = _pool(torch.where(measured, merged, torch.zeros_like(merged)), win, "max")
+    fits = ((merged - lo).abs() <= tol * lo) | ((merged - hi).abs() <= tol * hi)
+    return ~measured & (merged > 0) & (hi > 0) & ~fits
+
+
 # ---------------------------------------------------------------- all steps
 
 @torch.inference_mode()
-def fill(depth_m, pred, fusion, prev_log_s=None, ema=0.3, fly_core=0.04, fly_grow=3, fly_margin=0.03):
+def fill(depth_m, pred, fusion, prev_log_s=None, ema=0.3, fly_core=0.04, fly_grow=3, fly_margin=0.03,
+         seam_win=7, seam_tol=0.02, masks=None):
     """Fills the holes of depth_m. Returns (completed [m], log_s); 0 = empty.
 
     depth_m: sensor depth [m], 0 = hole. pred: model depth [m], inf = invalid. Both torch
     tensors (H, W) on the same device. fusion: a GradientFusion kept over frames (warm start).
     prev_log_s: global scale of the previous frame (log), ema: its smoothing over time.
     fly_core, fly_grow, fly_margin: flying-pixel filter (ramp_pixels), fly_core=0 switches it off.
+    seam_win, seam_tol: seam filter on the filled pixels (seam_pixels), seam_tol=0 switches it off.
+    masks: optional dict, receives "model_removed" (step 0), "seam_removed" (step 3) and "unfiltered"
+    (merged depth before step 3), for display.
     """
-    if fly_core > 0:                                                     # 0. flying pixels
-        pred = torch.where(ramp_pixels(pred, fly_core, int(fly_grow), fly_margin),
-                           torch.full_like(pred, float("inf")), pred)
+    measured = depth_m > 0
+    no = torch.zeros_like(measured)
+    ramp = ramp_pixels(pred, fly_core, int(fly_grow), fly_margin) if fly_core > 0 else no
+    pred = torch.where(ramp, torch.full_like(pred, float("inf")), pred)  # 0. flying pixels
     est, log_s = global_scale(depth_m, pred, prev_log_s, ema)            # 1. global scale
     est = fusion(depth_m, est)                                           # 2. local correction
-    return torch.where(depth_m > 0, depth_m, est), log_s
+    merged = torch.where(measured, depth_m, est)
+    seam, unfiltered = no, merged
+    if seam_tol > 0:                                                     # 3. seam / flying fills
+        seam = seam_pixels(merged, measured, int(seam_win), seam_tol)
+        if fly_core > 0:
+            seam = seam | (~measured & ramp_pixels(merged, fly_core, int(fly_grow), fly_margin))
+        merged = torch.where(seam, torch.zeros_like(merged), merged)
+    if masks is not None:
+        masks.update(model_removed=ramp, seam_removed=seam, unfiltered=unfiltered)
+    return merged, log_s

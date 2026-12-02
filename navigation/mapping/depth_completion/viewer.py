@@ -3,14 +3,15 @@
 Viewer for the depth completion in Rerun: a local Rerun window by default, or with --web the
 Rerun web viewer in the local network. It shows the three steps of the node side by side:
 
-    top:     RGB | sensor depth | model depth + flying-pixel filter | merged depth
+    top:     RGB | sensor depth | model depth + flying-pixel filter | merged depth + seam filter
     bottom:  3D: sensor only | model only | merged (filled orange) | merged (all in RGB)
 
 Model depth = model prediction times the global scale; pixels removed by the flying-pixel
 filter are magenta (image and cloud). Merged = measurement where the sensor measured, filled
-holes elsewhere. All depth images use the same colour scale (turbo, 0 m to --max-depth), so
-equal colours mean equal depth; hovering shows the depth in metres. All views are synchronised;
-the 3D views can be rotated (left drag), panned (right drag) and zoomed (scroll).
+holes elsewhere; filled pixels removed by the seam filter are magenta. All depth images use the
+same colour scale (turbo, 0 m to --max-depth), so equal colours mean equal depth; hovering
+shows the depth in metres. All views are synchronised; the 3D views can be rotated (left
+drag), panned (right drag) and zoomed (scroll).
 
 Runs exactly the code of the ROS node (depth_models.py + depth_fusion.fill), only with a display.
 
@@ -58,7 +59,7 @@ from depth_fusion import GradientFusion, fill, ramp_pixels  # noqa: E402
 from depth_models import MODELS, load_model  # noqa: E402
 
 FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
-INT_KEYS = ("down", "iters", "mis_win", "fly_grow")
+INT_KEYS = ("down", "iters", "mis_win", "fly_grow", "seam_win")
 FILLED_COLOR = (255, 140, 0)
 REMOVED_COLOR = (255, 0, 255)
 NEAR_M = 3.0
@@ -132,14 +133,6 @@ def live_frames(a):
 
 # ---------------------------------------------------------------- display
 
-def removed_mask(pred, fill_kw):
-    """The pixels fill() removes from the model depth (same function, same parameters)."""
-    core = fill_kw.get("fly_core", 0.04)
-    if core <= 0:
-        return torch.zeros_like(pred, dtype=torch.bool)
-    return ramp_pixels(pred, core, int(fill_kw.get("fly_grow", 3)), fill_kw.get("fly_margin", 0.03))
-
-
 def holdout_error(depth, d_t, pred, fusion_kw, fill_kw, log_s, rng):
     """AbsRel [%] and MAE [cm] below NEAR_M on hidden 32 px blocks of measured pixels, or None."""
     H, W = depth.shape
@@ -165,10 +158,10 @@ def blueprint(model_name, evaluate, scenes=False):
     cloud = lambda path, name: rrb.Spatial3DView(origin="cloud", contents=path, name=name, eye_controls=eye)
     rows = [rrb.Horizontal(image("image/rgb", "1 RGB"), image("image/sensor", "Sensor depth"),
                            image("image/model", f"2 {model_name} + filter (magenta = removed)"),
-                           image("image/merged", "3 Merged")),
+                           image("image/merged", "3 Merged + seam filter (magenta = removed)")),
             rrb.Horizontal(cloud("cloud/sensor/**", "Depth only (sensor)"),
                            cloud("cloud/model/**", f"RGB only ({model_name} + filter)"),
-                           cloud("cloud/merged/**", "Merged (filled orange)"),
+                           cloud("cloud/merged/**", "Merged (filled orange, removed magenta)"),
                            cloud("cloud/merged_rgb/**", "Merged (all in RGB)"))]
     shares = [1, 2]
     if evaluate:
@@ -216,10 +209,10 @@ def open_recording(name, a, first, model_name, scenes=False):
     rec.log("cloud", rr.ViewCoordinates.RDF, static=True)
     # overlay on the model depth: class 0 fully transparent, so only removed pixels are drawn
     # (opaque magenta) and the turbo colours of the depth below stay unchanged
-    rec.log("image/model/removed",
-            rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
-                                  rr.AnnotationInfo(1, "removed", (*REMOVED_COLOR, 255))]),
-            static=True)
+    for path in ("image/model/removed", "image/merged/removed"):
+        rec.log(path, rr.AnnotationContext([rr.AnnotationInfo(0, "kept", (0, 0, 0, 0)),
+                                            rr.AnnotationInfo(1, "removed", (*REMOVED_COLOR, 255))]),
+                static=True)
     return rec
 
 
@@ -231,9 +224,12 @@ def run(rec, frames, model, a, fusion_kw, fill_kw):
         fov_x = math.degrees(2 * math.atan(rgb.shape[1] / (2 * fx)))
         pred = model(rgb, fov_x)
         d_t = torch.from_numpy(depth).to(model.dev)
-        filled, log_s = fill(d_t, pred, fusion, log_s, **fill_kw)
+        masks = {}
+        filled, log_s = fill(d_t, pred, fusion, log_s, masks=masks, **fill_kw)
         filled = filled.cpu().numpy()
-        removed = removed_mask(pred, fill_kw).cpu().numpy()
+        removed = masks["model_removed"].cpu().numpy()
+        seam = masks["seam_removed"].cpu().numpy()
+        unfiltered = masks["unfiltered"].cpu().numpy()
         est = pred.cpu().numpy() * math.exp(log_s)
         est = np.where(np.isfinite(est), est, 0).astype(np.float32)   # model x global scale
         measured = depth > 0
@@ -244,6 +240,7 @@ def run(rec, frames, model, a, fusion_kw, fill_kw):
         rec.log("image/model", depth_img(np.where(removed, 0, est).astype(np.float32)))
         rec.log("image/model/removed", rr.SegmentationImage(removed.astype(np.uint8), opacity=1.0, draw_order=1.0))
         rec.log("image/merged", depth_img(filled))
+        rec.log("image/merged/removed", rr.SegmentationImage(seam.astype(np.uint8), opacity=1.0, draw_order=1.0))
 
         bp = lambda d: backproject(d, rgb, fx, fy, cx, cy, a.stride, a.max_depth)
         points = lambda d, col=None: (lambda p, c: rr.Points3D(p, colors=c if col is None else col, radii=-1.5))(*bp(d))
@@ -252,6 +249,7 @@ def run(rec, frames, model, a, fusion_kw, fill_kw):
         rec.log("cloud/model/removed", points(np.where(removed, est, 0), REMOVED_COLOR))
         rec.log("cloud/merged/measured", points(np.where(measured, filled, 0)))
         rec.log("cloud/merged/filled", points(np.where(measured, 0, filled), FILLED_COLOR))
+        rec.log("cloud/merged/removed", points(np.where(seam, unfiltered, 0), REMOVED_COLOR))
         rec.log("cloud/merged_rgb", points(filled))
 
         if a.eval:
@@ -265,7 +263,8 @@ def run(rec, frames, model, a, fusion_kw, fill_kw):
         now = time.perf_counter()
         if now - last >= 2.0:
             print(f"{n / (now - last):5.1f} Hz | global scale {math.exp(log_s):.3f} | "
-                  f"holes {100 * (~measured).mean():.0f} % | removed {100 * removed.mean():.1f} %"
+                  f"holes {100 * (~measured).mean():.0f} % | removed: model {100 * removed.mean():.1f} %, "
+                  f"seam {100 * seam.mean():.1f} %"
                   + (f" | error <3 m {err[0]:.2f} % / {err[1]:.1f} cm" if err else ""), flush=True)
             n, last = 0, now
 

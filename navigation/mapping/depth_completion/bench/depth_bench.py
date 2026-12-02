@@ -62,8 +62,8 @@ from depth_models import MOGE, MODELS, load_model  # noqa: E402
 
 
 FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
-FILL_KEYS = ("ema", "fly_core", "fly_grow", "fly_margin")
-INT_KEYS = ("down", "iters", "mis_win", "fly_grow")
+FILL_KEYS = ("ema", "fly_core", "fly_grow", "fly_margin", "seam_win", "seam_tol")
+INT_KEYS = ("down", "iters", "mis_win", "fly_grow", "seam_win")
 DEFAULTS = {}            # otherwise the defaults of depth_fusion.py apply
 NEAR_M = 3.0            # near range for the near metrics
 BLEED_REL = 0.10        # error above which a filled pixel counts as an outlier
