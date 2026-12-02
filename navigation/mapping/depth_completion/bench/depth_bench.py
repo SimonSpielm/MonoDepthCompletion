@@ -40,7 +40,7 @@ Metrics (each frame with a fresh fusion -> deterministic)
 Examples
 --------
   python depth_bench.py --synthetic 8
-  python depth_bench.py --synthetic 8 --sweep edge_jump=0,0.015,0.02 edge_grow=4,8
+  python depth_bench.py --synthetic 8 --sweep fly_core=0,0.04 fly_grow=2,3
   python depth_bench.py --frames frames.npz --preds preds.npz --set down=4
   python depth_bench.py --frames a.npz b.npz --predict moge2-b --num-tokens 600 --hold-px 128
 """
@@ -62,8 +62,8 @@ from depth_models import MOGE, MODELS, load_model  # noqa: E402
 
 
 FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
-FILL_KEYS = ("ema", "fly_core", "fly_grow", "fly_margin", "fly_k", "fly_rtol", "fly_frac", "edge_jump", "edge_grow")
-INT_KEYS = ("down", "iters", "mis_win", "edge_grow", "fly_k", "fly_grow")
+FILL_KEYS = ("ema", "fly_core", "fly_grow", "fly_margin")
+INT_KEYS = ("down", "iters", "mis_win", "fly_grow")
 DEFAULTS = {}            # otherwise the defaults of depth_fusion.py apply
 NEAR_M = 3.0            # near range for the near metrics
 BLEED_REL = 0.10        # error above which a filled pixel counts as an outlier
@@ -300,8 +300,8 @@ def main():
     ap.add_argument("--device", default=None,
                     help="device for the fusion (cpu / cuda / mps), default: cuda, else mps, else cpu")
     ap.add_argument("--threads", type=int, default=4, help="CPU threads (limited so the machine stays usable)")
-    ap.add_argument("--set", nargs="*", help="fixed parameters, e.g. down=4 edge_grow=4")
-    ap.add_argument("--sweep", nargs="*", help="grid, e.g. edge_jump=0.01,0.015 edge_grow=4,8")
+    ap.add_argument("--set", nargs="*", help="fixed parameters, e.g. down=4 fly_grow=3")
+    ap.add_argument("--sweep", nargs="*", help="grid, e.g. fly_core=0,0.04 mis_tol=0,0.15")
     ap.add_argument("--csv", help="also write results as CSV")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--hold-px", type=int, default=32, help="side length of the hidden blocks")

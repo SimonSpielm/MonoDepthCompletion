@@ -266,9 +266,9 @@ the ramp. The surfaces on both sides stay. Removed pixels are not filled.
 It is five pooling passes, about 1 ms on a GPU. On the raw model output of 4 recordings (judged
 against the sensor: flying = lies between foreground and background, good = within 5 % of the
 sensor) it removes 4.0 % of all pixels for Depth Pro 2 L and 4.5 % for MoGe-2 L 2400, of which
-only 0.7 % / 1.0 % of the good pixels. The old edge filter (`jump_edges`: discard everything
+only 0.7 % / 1.0 % of the good pixels. The earlier edge filter (discard everything
 within 4 px of a jump in 1/z) removed 15 % of all pixels, including 5–8 % of the good ones (27 %
-for PointDiT), and is now off by default (`edge_jump=0`).
+for PointDiT), and was removed.
 
 **Limits**
 
@@ -281,16 +281,15 @@ for PointDiT), and is now off by default (`edge_jump=0`).
   the wrong depth): 10 % of the filled pixels directly at edges are off by more than 10 %
   (Depth Pro 2 L), where the old edge filter filled only a quarter of these pixels.
 
-An alternative 3D filter (`flying_pixels`: a point needs enough neighbours within a radius that
-grows with depth) is gentler but catches fewer flying pixels; it can be switched on with `fly_k=7`.
+A 3D neighbour filter (a point needs enough neighbours within a radius that grows with depth)
+was tested as well: gentler, but it caught only half as many flying pixels and took ten times
+longer on the GPU (13 ms instead of 1.3 ms).
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `fly_core` | 0.04 | relative depth change in the 3×3 window that counts as ramp core, 0 = filter off |
 | `fly_grow` | 3 px | how far from the core the flat ends of the ramp are searched |
 | `fly_margin` | 0.03 | how clearly a pixel must lie between foreground and background |
-| `fly_k`, `fly_rtol`, `fly_frac` | 0, 0.02, 0.5 | optional 3D neighbour filter (window, radius, share) |
-| `edge_jump`, `edge_grow` | 0, 4 px | old edge filter, off |
 
 ## ROS node
 
@@ -309,7 +308,7 @@ completion: in 14.2 Hz | out 8.1 Hz | latency 180 ms | convert 0.6 | model 53.0 
 | File | Content |
 |---|---|
 | `depth_models.py` | models, `load_model(name)` |
-| `depth_fusion.py` | `fill` (steps 0–2), `ramp_pixels`, `global_scale`, `GradientFusion`, `flying_pixels`, `jump_edges` |
+| `depth_fusion.py` | `fill` (steps 0–2), `ramp_pixels`, `global_scale`, `GradientFusion` |
 | `depth_completion_node.py` | ROS node (step 3 of the pipeline) |
 | `viewer.py` | Rerun viewer (local window, or `--web` for the web viewer in the network) with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth. Bottom, in 3D: sensor only, model only, merged (filled points orange), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
 | `bench/` | offline benchmark without ROS, with its own documentation and all results: [bench/README.md](bench/README.md) |

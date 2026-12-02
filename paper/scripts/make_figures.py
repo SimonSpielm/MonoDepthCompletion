@@ -46,8 +46,8 @@ def load(scene, i=0, tag="moge2-b600"):
     return d["rgb"][i], depth, pred, f_px
 
 
-def complete(depth, pred, edge_jump=0.015):
-    out, log_s = fill(torch.from_numpy(depth), torch.from_numpy(pred), GradientFusion(), edge_jump=edge_jump)
+def complete(depth, pred, fly_core=0.04):
+    out, log_s = fill(torch.from_numpy(depth), torch.from_numpy(pred), GradientFusion(), fly_core=fly_core)
     est = np.where(np.isfinite(pred), pred * math.exp(log_s), 0).astype(np.float32)
     return out.numpy(), est
 
@@ -127,10 +127,10 @@ def backproject(depth, rgb, f_px, mask, stride=1, max_depth=7.0):
 
 def cloud():
     rgb, depth, pred, f_px = load("azure_kinect")
-    raw, _ = complete(depth, pred, edge_jump=0)
+    raw, _ = complete(depth, pred, fly_core=0)
     out, _ = complete(depth, pred)
     meas = depth > 0
-    views = [("Sensor", depth, None), ("Completed, no edge filter", raw, raw), ("Completed, edge filter", out, out)]
+    views = [("Sensor", depth, None), ("Completed, no filter", raw, raw), ("Completed, flying-pixel filter", out, out)]
     fig, axes = plt.subplots(1, 3, figsize=(TEXT_W, TEXT_W * 0.23))
     for ax, (title, d, comp) in zip(axes, views):
         p1, c1 = backproject(depth, rgb, f_px, meas)

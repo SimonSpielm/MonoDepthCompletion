@@ -54,11 +54,11 @@ import rerun.blueprint as rrb  # noqa: E402
 import torch  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from depth_fusion import GradientFusion, fill, flying_pixels, ramp_pixels  # noqa: E402
+from depth_fusion import GradientFusion, fill, ramp_pixels  # noqa: E402
 from depth_models import MODELS, load_model  # noqa: E402
 
 FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
-INT_KEYS = ("down", "iters", "mis_win", "edge_grow", "fly_grow", "fly_k")
+INT_KEYS = ("down", "iters", "mis_win", "fly_grow")
 FILLED_COLOR = (255, 140, 0)
 REMOVED_COLOR = (255, 0, 255)
 NEAR_M = 3.0
@@ -133,15 +133,11 @@ def live_frames(a):
 # ---------------------------------------------------------------- display
 
 def removed_mask(pred, fill_kw):
-    """The pixels fill() removes from the model depth (same parameters, same functions)."""
+    """The pixels fill() removes from the model depth (same function, same parameters)."""
     core = fill_kw.get("fly_core", 0.04)
-    rm = torch.zeros_like(pred, dtype=torch.bool)
-    if core > 0:
-        rm |= ramp_pixels(pred, core, int(fill_kw.get("fly_grow", 3)), fill_kw.get("fly_margin", 0.03))
-    if fill_kw.get("fly_k", 0) > 0:
-        rm |= flying_pixels(pred, int(fill_kw["fly_k"]), fill_kw.get("fly_rtol", 0.02),
-                            fill_kw.get("fly_frac", 0.5))[1]
-    return rm
+    if core <= 0:
+        return torch.zeros_like(pred, dtype=torch.bool)
+    return ramp_pixels(pred, core, int(fill_kw.get("fly_grow", 3)), fill_kw.get("fly_margin", 0.03))
 
 
 def holdout_error(depth, d_t, pred, fusion_kw, fill_kw, log_s, rng):
@@ -201,11 +197,11 @@ def open_recording(name, a, first, model_name, scenes=False):
     """One recording (= one scene in the recording list). The first one starts the viewer (local
     window, or with --web the gRPC server and the web viewer), the others connect to it."""
     rec = rr.RecordingStream("depth_completion_viewer", recording_id=name)
-    host = socket.gethostname()
     if first and not a.web:
         # standard Rerun viewer, a local window; it keeps at most --memory-limit
         rec.spawn(memory_limit=a.memory_limit)
     elif first:
+        host = socket.gethostname()
         # no local window: serve the data and the web viewer in the local network. The server
         # keeps at most --memory-limit and drops the oldest frames beyond that, so logging never
         # blocks. The browser loads the page from :9090 and the data from :9876; allow that

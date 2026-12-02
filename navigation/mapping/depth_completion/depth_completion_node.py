@@ -181,7 +181,8 @@ class DepthCompletion(Node):
 
 
 def main():
-    print(f"Loading {MODEL} ({NUM_TOKENS} tokens) ...")
+    print(f"Loading {MODEL}" + (f" ({NUM_TOKENS} tokens)" if MODEL.startswith("moge") else
+                                 f" (stream {STREAM}, window {STREAM_WINDOW})") + " ...")
     model = load_model(MODEL, NUM_TOKENS, stream=STREAM, window=STREAM_WINDOW)
     if model.dev.type == "cpu":
         print("WARNING: no GPU, model and fusion run on the CPU (very slow).")

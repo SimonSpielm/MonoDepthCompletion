@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 
-# ---------------------------------------------------------------- gradient fusion (GPU)
+# ---------------------------------------------------------------- helpers
 
 def _block_stats(z, m, f):
     """Masked mean, variance and coverage per f×f block (avg_pool = cv2 INTER_AREA)."""
@@ -38,6 +38,59 @@ def _block_stats(z, m, f):
     mean = torch.where(frac == 0, torch.zeros_like(mean), mean)
     return mean, var, frac
 
+
+def _pool(x, w, mode):
+    """w x w max / min filter of an (H, W) map, same size."""
+    x = x[None, None]
+    return (F.max_pool2d(x, w, 1, w // 2) if mode == "max" else -F.max_pool2d(-x, w, 1, w // 2))[0, 0]
+
+
+# ---------------------------------------------------------------- 0. flying-pixel filter
+
+def ramp_pixels(z, core=0.04, grow=3, margin=0.03):
+    """Flying pixels of a model depth map z [m] (0 / inf = invalid): the ramp the model draws
+    across a depth discontinuity, without the surfaces on either side. Returns a mask.
+
+    1. Core: the depth changes by more than `core` (relative) inside the 3x3 window. No real
+       surface is that steep against the viewing ray, so these pixels are surely on a ramp.
+    2. Zone: the core dilated by `grow` px; only here more than the core may be removed.
+    3. Between: foreground = smallest, background = largest depth in a (2 grow + 3) window,
+       which reaches across the core onto both sides. A pixel is between if it lies more than
+       `margin` behind the foreground and more than `margin` in front of the background.
+    Removed: core | (zone & between). Pixels on the object (~ foreground) or on the wall behind
+    it (~ background) stay, the flat ends of the ramp go. Five pooling passes, ~1 ms on a GPU.
+    Limits: the zone grows in every direction, so a slanted surface next to an edge (floor in
+    front of a chair) can count as between; jumps below ~2 margin are only cut at the core; the
+    floor itself counts as core beyond ~10 m (relative change per pixel grows with distance)."""
+    v = torch.isfinite(z) & (z > 0)
+    lo = torch.where(v, z, torch.full_like(z, 1e9))
+    hi = torch.where(v, z, torch.zeros_like(z))
+    c = v & (_pool(hi, 3, "max") - _pool(lo, 3, "min") > core * z)
+    if grow <= 0:
+        return c
+    w = 2 * grow + 3
+    between = v & (z > _pool(lo, w, "min") * (1 + margin)) & (z < _pool(hi, w, "max") / (1 + margin))
+    zone = _pool(c.float(), 2 * grow + 1, "max") > 0
+    return c | (zone & between)
+
+
+# ---------------------------------------------------------------- 1. global scale
+
+def global_scale(depth_m, pred, prev_log_s=None, ema=0.3):
+    """Model depth times the median of measurement / model (every 4th pixel), smoothed over time.
+    Returns (scaled prediction with 0 = invalid, log of the scale)."""
+    pvalid = torch.isfinite(pred) & (pred > 0)
+    sub = ((depth_m > 0) & pvalid)[::4, ::4]
+    log_s = prev_log_s if prev_log_s is not None else 0.0
+    if int(sub.sum()) > 200:
+        ratio = depth_m[::4, ::4][sub] / pred[::4, ::4][sub]
+        cur = float(torch.log(torch.quantile(ratio, 0.5) if ratio.numel() <= 16_000_000
+                              else ratio.median()))
+        log_s = cur if prev_log_s is None else (1 - ema) * prev_log_s + ema * cur
+    return torch.where(pvalid, pred * math.exp(log_s), torch.zeros_like(pred)), log_s
+
+
+# ---------------------------------------------------------------- 2. gradient fusion (GPU)
 
 class GradientFusion:
     """Local correction of the model depth M towards the measurement Z, in log depth:
@@ -153,129 +206,20 @@ class GradientFusion:
         return torch.where(pv, est * torch.exp(c_full), zero)
 
 
-def global_scale(depth_m, pred, prev_log_s=None, ema=0.3):
-    """Model depth times the median of measurement / model (every 4th pixel), smoothed over time.
-    Returns (scaled prediction with 0 = invalid, log of the scale)."""
-    pvalid = torch.isfinite(pred) & (pred > 0)
-    sub = ((depth_m > 0) & pvalid)[::4, ::4]
-    log_s = prev_log_s if prev_log_s is not None else 0.0
-    if int(sub.sum()) > 200:
-        ratio = depth_m[::4, ::4][sub] / pred[::4, ::4][sub]
-        cur = float(torch.log(torch.quantile(ratio, 0.5) if ratio.numel() <= 16_000_000
-                              else ratio.median()))
-        log_s = cur if prev_log_s is None else (1 - ema) * prev_log_s + ema * cur
-    return torch.where(pvalid, pred * math.exp(log_s), torch.zeros_like(pred)), log_s
-
-
-def jump_edges(est, edge_jump, edge_grow, w=5):
-    """Depth edges of est, dilated by edge_grow px (find the edge -> zone around it).
-
-    An edge is a jump of more than edge_jump [1/m] in inverse depth q = 1/z inside a w×w window.
-    Measured in 1/z, a flat surface such as the floor changes evenly at any distance (a
-    plane is linear in 1/z) and is not mistaken for an edge, while the soft ramp the model draws
-    between an object at 1.5 m and a wall at 3 m is a jump of ~0.33 1/m.
-    """
-    v = est > 0
-    q = torch.where(v, 1.0 / torch.where(v, est, torch.ones_like(est)), torch.zeros_like(est))
-    qmax = F.max_pool2d(q[None, None], w, 1, w // 2)[0, 0]
-    qmin = -F.max_pool2d(-torch.where(v, q, torch.full_like(q, 1e9))[None, None], w, 1, w // 2)[0, 0]
-    edge = v & (qmax - qmin > edge_jump)
-    if edge_grow > 0:
-        g = 2 * edge_grow + 1
-        edge = F.max_pool2d(edge[None, None].float(), g, 1, edge_grow)[0, 0] > 0
-    return edge
-
-
-def _pool(x, w, mode):
-    """w x w max / min filter of an (H, W) map, same size."""
-    x = x[None, None]
-    return (F.max_pool2d(x, w, 1, w // 2) if mode == "max" else -F.max_pool2d(-x, w, 1, w // 2))[0, 0]
-
-
-def ramp_pixels(z, core=0.04, grow=3, margin=0.03):
-    """Flying pixels of a model depth map z [m] (0 / inf = invalid): the ramp the model draws
-    across a depth discontinuity, without the surfaces on either side. Returns a mask.
-
-    1. Core: the depth changes by more than `core` (relative) inside the 3x3 window. No real
-       surface is that steep against the viewing ray, so these pixels are surely on a ramp.
-    2. Zone: the core dilated by `grow` px; only here more than the core may be removed.
-    3. Between: foreground = smallest, background = largest depth in a (2 grow + 3) window,
-       which reaches across the core onto both sides. A pixel is between if it lies more than
-       `margin` behind the foreground and more than `margin` in front of the background.
-    Removed: core | (zone & between). Pixels on the object (~ foreground) or on the wall behind
-    it (~ background) stay, the flat ends of the ramp go. Five pooling passes, ~1 ms on a GPU.
-    Limits: the zone grows in every direction, so a slanted surface next to an edge (floor in
-    front of a chair) can count as between; jumps below ~2 margin are only cut at the core; the
-    floor itself counts as core beyond ~10 m (relative change per pixel grows with distance)."""
-    v = torch.isfinite(z) & (z > 0)
-    lo = torch.where(v, z, torch.full_like(z, 1e9))
-    hi = torch.where(v, z, torch.zeros_like(z))
-    c = v & (_pool(hi, 3, "max") - _pool(lo, 3, "min") > core * z)
-    if grow <= 0:
-        return c
-    w = 2 * grow + 3
-    between = v & (z > _pool(lo, w, "min") * (1 + margin)) & (z < _pool(hi, w, "max") / (1 + margin))
-    zone = _pool(c.float(), 2 * grow + 1, "max") > 0
-    return c | (zone & between)
-
-
-def flying_pixels(z, k=7, rtol=0.02, frac=0.5):
-    """3D filter for flying pixels of a depth map z [m] (0 / inf = invalid); removes them.
-
-    A point on a surface has many neighbours that are also close in 3D; a point on the ramp a
-    model draws between foreground and background lies alone between the two surfaces. For each
-    pixel, the k x k image neighbours count as close if their depth differs by less than rtol * z
-    (in an organised point cloud the lateral distance is bounded by the window, so this is a
-    3D radius that grows with z). Pixels with fewer than frac of their valid neighbours close
-    are flying and set to inf.
-    The window is walked offset by offset on shifted views of the padded map, counting into two
-    image-sized buffers, so memory stays O(H*W) instead of O(k*k*H*W).
-    Returns (z_out, flying mask)."""
-    H, W = z.shape
-    r = k // 2
-    v = torch.isfinite(z) & (z > 0)
-    zz = torch.where(v, z, torch.zeros_like(z))
-    zp = F.pad(zz, (r, r, r, r))                                       # 0 = invalid / outside
-    tol = rtol * zz
-    n_valid = torch.zeros_like(zz)
-    n_close = torch.zeros_like(zz)
-    for dy in range(k):
-        for dx in range(k):
-            if dy == r and dx == r:
-                continue                                               # not the pixel itself
-            nb = zp[dy:dy + H, dx:dx + W]
-            nv = nb > 0
-            n_valid += nv
-            n_close += nv & ((nb - zz).abs() < tol)
-    fly = v & (n_close < frac * n_valid.clamp_min(1))
-    return torch.where(fly, torch.full_like(z, float("inf")), z), fly
-
+# ---------------------------------------------------------------- all steps
 
 @torch.inference_mode()
-def fill(depth_m, pred, fusion, prev_log_s=None, ema=0.3, fly_core=0.04, fly_grow=3,
-         fly_margin=0.03, fly_k=0, fly_rtol=0.02, fly_frac=0.5, edge_jump=0.0, edge_grow=4):
+def fill(depth_m, pred, fusion, prev_log_s=None, ema=0.3, fly_core=0.04, fly_grow=3, fly_margin=0.03):
     """Fills the holes of depth_m. Returns (completed [m], log_s); 0 = empty.
 
     depth_m: sensor depth [m], 0 = hole. pred: model depth [m], inf = invalid. Both torch
     tensors (H, W) on the same device. fusion: a GradientFusion kept over frames (warm start).
     prev_log_s: global scale of the previous frame (log), ema: its smoothing over time.
-
-    Flying-pixel filter on the model depth, before everything else (removed pixels are not
-    filled): ramp_pixels with fly_core (0 = off), fly_grow [px], fly_margin; optionally also
-    the 3D neighbour filter flying_pixels with fly_k [px] (0 = off, default), fly_rtol, fly_frac.
-    Old edge filter (jump_edges), off by default, kept for comparison: edge_jump [1/m] = jump in
-    1/z that counts as an edge, edge_grow [px] = zone around it in which nothing is filled.
+    fly_core, fly_grow, fly_margin: flying-pixel filter (ramp_pixels), fly_core=0 switches it off.
     """
-    valid = depth_m > 0
-    inf = torch.full_like(pred, float("inf"))
     if fly_core > 0:                                                     # 0. flying pixels
-        pred = torch.where(ramp_pixels(pred, fly_core, int(fly_grow), fly_margin), inf, pred)
-    if fly_k > 0:
-        pred, _ = flying_pixels(pred, int(fly_k), fly_rtol, fly_frac)
+        pred = torch.where(ramp_pixels(pred, fly_core, int(fly_grow), fly_margin),
+                           torch.full_like(pred, float("inf")), pred)
     est, log_s = global_scale(depth_m, pred, prev_log_s, ema)            # 1. global scale
     est = fusion(depth_m, est)                                           # 2. local correction
-    keep = est > 0                                                       # old edge filter
-    if edge_jump > 0:
-        keep &= ~jump_edges(est, edge_jump, edge_grow)
-    filled = torch.where(valid, depth_m, torch.where(keep, est, torch.zeros_like(est)))
-    return filled, log_s
+    return torch.where(depth_m > 0, depth_m, est), log_s

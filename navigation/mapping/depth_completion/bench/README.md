@@ -87,7 +87,7 @@ python depth_bench.py --synthetic 8
 ```
 
 ```bash
-python depth_bench.py --synthetic 8 --sweep edge_jump=0,0.015,0.02 edge_grow=4,8
+python depth_bench.py --synthetic 8 --sweep fly_core=0,0.04 fly_grow=2,3
 ```
 
 ```bash
@@ -100,9 +100,8 @@ python depth_bench.py --frames a.npz b.npz --predict moge2-b --num-tokens 600 --
 
 `--set` and `--sweep` set any parameter of `GradientFusion`
 (`down, lam, mu, sigma_edge, outlier, iters, tol, mis_tol, mis_win`) and the parameters of `fill`
-(`ema, fly_core, fly_grow, fly_margin, fly_k, fly_rtol, fly_frac, edge_jump, edge_grow`).
-`fly_core=0` switches the flying-pixel filter off, `edge_jump=0.015` switches the old edge filter
-back on. The result tables below were measured with the earlier fusion and edge filter.
+(`ema, fly_core, fly_grow, fly_margin`).
+`fly_core=0` switches the flying-pixel filter off. The result tables below were measured with the earlier fusion and edge filter.
 Without them, the defaults of `depth_fusion.py` (= production) apply.
 
 ## Runtime

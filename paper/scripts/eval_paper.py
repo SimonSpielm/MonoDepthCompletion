@@ -41,7 +41,7 @@ DC = os.path.join(ROOT, "navigation", "mapping", "depth_completion")
 sys.path.insert(0, DC)
 sys.path.insert(0, os.path.join(DC, "bench"))
 import depth_bench as B  # noqa: E402
-from depth_fusion import GradientFusion, global_scale, jump_edges  # noqa: E402
+from depth_fusion import GradientFusion, global_scale  # noqa: E402
 
 FRAMES = os.path.join(ROOT, "rosbags", "frames")
 SCENES = ["depth_estimation", "octomap", "azure_kinect", "rosbag", "rosbag2", "moge_szene"]
@@ -97,6 +97,19 @@ def local_mean(depth_m, est, radius=16, f=4):
     c = pool(r) / torch.clamp(pool(both.float()), min=0.05)
     c = F.interpolate(c, size=(H, W), mode="bilinear", align_corners=False)[0, 0]
     return torch.where(est > 0, est * torch.exp(c), est)
+
+
+def jump_edges(est, edge_jump, edge_grow, w=5):
+    """The paper's edge filter (formerly depth_fusion.jump_edges): jumps of more than edge_jump
+    [1/m] in 1/z inside a w x w window, dilated by edge_grow px."""
+    v = est > 0
+    q = torch.where(v, 1.0 / torch.where(v, est, torch.ones_like(est)), torch.zeros_like(est))
+    qmax = F.max_pool2d(q[None, None], w, 1, w // 2)[0, 0]
+    qmin = -F.max_pool2d(-torch.where(v, q, torch.full_like(q, 1e9))[None, None], w, 1, w // 2)[0, 0]
+    edge = v & (qmax - qmin > edge_jump)
+    if edge_grow > 0:
+        edge = F.max_pool2d(edge[None, None].float(), 2 * edge_grow + 1, 1, edge_grow)[0, 0] > 0
+    return edge
 
 
 # ---------------------------------------------------------------- one frame of a variant
