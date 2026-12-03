@@ -175,7 +175,8 @@ Step 6 is not started; `Arm_Collision_Model` instantiates it.
 ## Dev viewer
 
 `depth_completion/viewer.py` shows the three steps of step 3 side by side in Rerun (a local
-window, or with `--web` the web viewer in the local network, e.g. when it runs on the robot PC). Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels
+window, or with `--serve` a gRPC server that a Rerun viewer on another machine connects to, e.g.
+when it runs on the robot PC). Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels
 magenta) and merged depth. Bottom, as 3D point clouds (rotatable with the mouse): sensor only,
 model only, merged with the filled points in orange, and merged with all points in RGB. It runs
 exactly the code of step 3 (`depth_models` + `depth_fusion.fill`). It is not part of the
@@ -189,7 +190,13 @@ python navigation/mapping/depth_completion/viewer.py
 ```
 
 ```bash
-python navigation/mapping/depth_completion/viewer.py --web
+python navigation/mapping/depth_completion/viewer.py --serve
+```
+
+On the other machine (same Rerun version):
+
+```bash
+rerun --connect rerun+http://rmc-lx0481:9876/proxy
 ```
 
 ```bash

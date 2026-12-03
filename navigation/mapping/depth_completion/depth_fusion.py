@@ -49,7 +49,7 @@ def _pool(x, w, mode):
 
 # ---------------------------------------------------------------- 0. flying-pixel filter
 
-def ramp_pixels(z, core=0.04, grow=3, margin=0.03):
+def ramp_pixels(z, core=0.04, grow=6, margin=0.02):
     """Flying pixels of a model depth map z [m] (0 / inf = invalid): the ramp the model draws
     across a depth discontinuity, without the surfaces on either side. Returns a mask.
 
@@ -227,7 +227,7 @@ def seam_pixels(merged, measured, win=7, tol=0.02):
 # ---------------------------------------------------------------- all steps
 
 @torch.inference_mode()
-def fill(depth_m, pred, fusion, prev_log_s=None, ema=0.3, fly_core=0.04, fly_grow=3, fly_margin=0.03,
+def fill(depth_m, pred, fusion, prev_log_s=None, ema=0.3, fly_core=0.04, fly_grow=6, fly_margin=0.02,
          seam_win=7, seam_tol=0.02, masks=None):
     """Fills the holes of depth_m. Returns (completed [m], log_s); 0 = empty.
 

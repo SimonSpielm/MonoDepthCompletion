@@ -258,16 +258,28 @@ the ramp. The surfaces on both sides stay. Removed pixels are not filled.
 
 1. **Core**: pixels whose depth changes by more than 4 % (`fly_core`) inside their 3×3 window.
    No real surface is that steep against the viewing ray, so these pixels are surely on a ramp.
-2. **Zone**: the core is dilated by 3 px (`fly_grow`). Only here may more than the core be removed.
-3. **Between**: in a 9×9 window the nearest depth is the foreground, the farthest the background.
-   A zone pixel is removed only if it lies more than 3 % (`fly_margin`) behind the foreground and
-   more than 3 % in front of the background, i.e. on the flat end of the ramp. Pixels on the
+2. **Zone**: the core is dilated by 6 px (`fly_grow`). Only here may more than the core be removed.
+3. **Between**: in a 15×15 window the nearest depth is the foreground, the farthest the background.
+   A zone pixel is removed only if it lies more than 2 % (`fly_margin`) behind the foreground and
+   more than 2 % in front of the background, i.e. on the flat end of the ramp. Pixels on the
    object or on the wall stay.
 
 It is five pooling passes, about 1 ms on a GPU. On the raw model output of 4 recordings (judged
 against the sensor: flying = lies between foreground and background, good = within 5 % of the
-sensor) it removes 4.0 % of all pixels for Depth Pro 2 L and 4.5 % for MoGe-2 L 2400, of which
-only 0.7 % / 1.0 % of the good pixels. The earlier edge filter (discard everything
+sensor), Depth Pro 2 B:
+
+| `fly_grow`, `fly_margin` | flying removed | good removed | all removed |
+|---|---|---|---|
+| 3 px, 3 % (earlier default) | 19 % | 0.6 % | 4.0 % |
+| 5 px, 2 % | 40 % | 1.1 % | 6.7 % |
+| **6 px, 2 % (default)** | **45 %** | **1.3 %** | **7.7 %** |
+| 8 px, 1.5 % | 51 % | 2.3 % | 11.6 % |
+
+The width of the zone is the main lever; beyond 6 px it catches little more but removes clearly
+more good pixels. In the full pipeline (with steps 1–3, `--hold-px 128`) the stricter filter also
+lowers the error in large holes (3.28 → 2.95 %, coverage 96 → 92 %) and edge bleed (0.37 →
+0.21 %), but the filled edge band shrinks from 43 % to 16 % coverage: near edges the map gets
+holes instead of guesses. The earlier edge filter (discard everything
 within 4 px of a jump in 1/z) removed 15 % of all pixels, including 5–8 % of the good ones (27 %
 for PointDiT), and was removed.
 
@@ -275,7 +287,7 @@ for PointDiT), and was removed.
 
 - The zone grows in every direction, so a slanted surface next to an edge (floor in front of a
   chair) can count as "between" and is removed too.
-- Jumps smaller than about 6 % (twice `fly_margin`) are only cut at the core.
+- Jumps smaller than about 4 % (twice `fly_margin`) are only cut at the core.
 - The floor far away changes by more than 4 % per pixel and counts as core beyond about 10 m.
 - Edges of the model that are a few pixels off the real edge are not flying pixels and stay. In
   the benchmark this is most of the remaining error at edges (thin objects such as chair legs at
@@ -289,15 +301,18 @@ longer on the GPU (13 ms instead of 1.3 ms).
 | Parameter | Default | Meaning |
 |---|---|---|
 | `fly_core` | 0.04 | relative depth change in the 3×3 window that counts as ramp core, 0 = filter off |
-| `fly_grow` | 3 px | how far from the core the flat ends of the ramp are searched |
-| `fly_margin` | 0.03 | how clearly a pixel must lie between foreground and background |
+| `fly_grow` | 6 px | how far from the core the flat ends of the ramp are searched |
+| `fly_margin` | 0.02 | how clearly a pixel must lie between foreground and background |
 
 ### Step 3: seam filter on the filled pixels
 
-Step 0 only sees the model depth. After the fusion, a new kind of floating point appears at the
-seam between measured and filled pixels: model and sensor edges are a few pixels apart, and in
-narrow sensor holes (speckle, shadows next to objects) the fused depth lies a few percent in
-front of or behind the measured surface. In 3D these are orange lines parallel to the surface.
+Step 0 only sees the model depth, so it cannot tell whether a model pixel fits the measurement
+next to it. Where it does not, a filled pixel floats in front of or behind the measured surface
+(orange lines parallel to the surface in the viewer). These are model errors, not fusion errors:
+filled with model × global scale only, 10.5 % of the filled pixels next to measurements do not
+fit; the fusion repairs most of them (2.1 % left), and 96 % of the rest were already wrong in the
+model alone. The fusion cannot pull them, because the model sees an edge there and the
+correction field is cut at model edges.
 
 Rule: a filled pixel with measured pixels in its `seam_win` × `seam_win` window must match the
 nearest or the farthest of them within `seam_tol` (relative); otherwise it is removed. In
@@ -305,7 +320,7 @@ addition, the ramp test of step 0 runs once more on the merged depth (filled pix
 The inside of large holes (no measured neighbours) is not touched. Measured pixels are never
 removed.
 
-Benchmark (Depth Pro 2 B, 4 recordings, `--hold-px 128`):
+Benchmark (Depth Pro 2 B, 4 recordings, `--hold-px 128`, step 0 still with 3 px / 3 %):
 
 | | large holes AbsRel / cov | edge bleed / cov |
 |---|---|---|
@@ -339,7 +354,7 @@ completion: in 14.2 Hz | out 8.1 Hz | latency 180 ms | convert 0.6 | model 53.0 
 | `depth_models.py` | models, `load_model(name)` |
 | `depth_fusion.py` | `fill` (steps 0–3), `ramp_pixels`, `seam_pixels`, `global_scale`, `GradientFusion` |
 | `depth_completion_node.py` | ROS node (step 3 of the pipeline) |
-| `viewer.py` | Rerun viewer (local window, or `--web` for the web viewer in the network) with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth with the seam filter (removed pixels magenta). Bottom, in 3D: sensor only, model only, merged (filled points orange, removed magenta), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
+| `viewer.py` | Rerun viewer (local window, or `--serve` for a Rerun viewer on another machine) with the three steps side by side. Top: RGB, sensor depth, model depth with the flying-pixel filter (removed pixels magenta), merged depth with the seam filter (removed pixels magenta). Bottom, in 3D: sensor only, model only, merged (filled points orange, removed magenta), merged (all in RGB). Live via ROS or offline with `--frames a.npz b.npz` (one scene per file, chosen in the recording list at the top left); filter switchable with `--set fly_core=0`, `--eval` shows the error below 3 m as a curve |
 | `bench/` | offline benchmark without ROS, with its own documentation and all results: [bench/README.md](bench/README.md) |
 
 ```bash
@@ -350,6 +365,10 @@ python navigation/mapping/depth_completion/viewer.py
 python navigation/mapping/depth_completion/viewer.py --frames rosbags/frames/octomap.npz rosbags/frames/rosbag.npz
 ```
 
-By default the viewer opens the standard Rerun window. With `--web` it opens no window but serves
-the web viewer in the local network (ports 9876 and 9090) and prints the link, e.g. `http://rmc-lx0481:9090/?url=rerun%2Bhttp://rmc-lx0481:9876/proxy`.
-Open it in a browser on any machine in the network.
+By default the viewer opens the standard Rerun window. With `--serve` it opens no window but
+starts a gRPC server on port 9876 (e.g. on the robot PC). From another machine in the network,
+connect a Rerun viewer of the same version (0.44):
+
+```bash
+rerun --connect rerun+http://rmc-lx0481:9876/proxy
+```

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Viewer for the depth completion in Rerun: a local Rerun window by default, or with --web the
-Rerun web viewer in the local network. It shows the three steps of the node side by side:
+Viewer for the depth completion in Rerun: a local Rerun window by default, or with --serve a
+gRPC server that a Rerun viewer on another machine connects to. It shows the three steps of the node side by side:
 
     top:     RGB | sensor depth | model depth + flying-pixel filter | merged depth + seam filter
     bottom:  3D: sensor only | model only | merged (filled orange) | merged (all in RGB)
@@ -16,7 +16,7 @@ drag), panned (right drag) and zoomed (scroll).
 Runs exactly the code of the ROS node (depth_models.py + depth_fusion.fill), only with a display.
 
     python navigation/mapping/depth_completion/viewer.py                         # live, ROS 2
-    python navigation/mapping/depth_completion/viewer.py --web                   # web viewer
+    python navigation/mapping/depth_completion/viewer.py --serve                 # server, no window
     python navigation/mapping/depth_completion/viewer.py --frames a.npz b.npz    # offline, no ROS
     python navigation/mapping/depth_completion/viewer.py --model moge --num-tokens 2400
     python navigation/mapping/depth_completion/viewer.py --set fly_core=0        # filter off
@@ -27,10 +27,10 @@ the top left. Live mode subscribes the raw bridge topics (--color, --depth, --in
 
 Default model: Depth Pro 2 B in streaming mode (as the node); --per-frame for single images.
 
-By default the script spawns the standard Rerun viewer (a local window). With --web it opens no
-window but serves the data (gRPC, port 9876) and the web viewer (port 9090) on all interfaces and
-prints the link; open it in a browser on any machine in the local network (e.g. when the script
-runs on the robot PC).
+By default the script spawns the standard Rerun viewer (a local window). With --serve it opens no
+window but starts a gRPC server on all interfaces (port 9876, e.g. on the robot PC). Connect a
+Rerun viewer of the same version from another machine in the network:
+    rerun --connect rerun+http://<host>:9876/proxy
 
 --eval adds the error below 3 m as curves over time (AbsRel [%], MAE [cm]). For that, random
 32 px blocks of measured pixels are hidden, filled and compared with the measurement; this
@@ -188,20 +188,18 @@ def backproject(depth, rgb, fx, fy, cx, cy, stride, max_depth):
 
 def open_recording(name, a, first, model_name, scenes=False):
     """One recording (= one scene in the recording list). The first one starts the viewer (local
-    window, or with --web the gRPC server and the web viewer), the others connect to it."""
+    window, or with --serve the gRPC server), the others connect to it."""
     rec = rr.RecordingStream("depth_completion_viewer", recording_id=name)
-    if first and not a.web:
+    if first and not a.serve:
         # standard Rerun viewer, a local window; it keeps at most --memory-limit
         rec.spawn(memory_limit=a.memory_limit)
     elif first:
         host = socket.gethostname()
-        # no local window: serve the data and the web viewer in the local network. The server
-        # keeps at most --memory-limit and drops the oldest frames beyond that, so logging never
-        # blocks. The browser loads the page from :9090 and the data from :9876; allow that
-        # origin (CORS), by hostname or by IP.
-        rec.serve_grpc(grpc_port=9876, server_memory_limit=a.memory_limit, cors_allow_origin=["http://*:9090"])
-        rr.serve_web_viewer(web_port=9090, open_browser=False, connect_to=f"rerun+http://{host}:9876/proxy")
-        print(f"Rerun web viewer: http://{host}:9090/?url=rerun%2Bhttp://{host}:9876/proxy", flush=True)
+        # no local window: a gRPC server on all interfaces that viewers on other machines connect
+        # to. It keeps at most --memory-limit and drops the oldest frames beyond that, so logging
+        # never blocks; a viewer that connects later still gets what is kept.
+        rec.serve_grpc(grpc_port=9876, server_memory_limit=a.memory_limit)
+        print(f"Rerun server running. Connect with:  rerun --connect rerun+http://{host}:9876/proxy", flush=True)
     else:
         rec.connect_grpc("rerun+http://127.0.0.1:9876/proxy")
     rr.send_recording_name(name, recording=rec)
@@ -275,7 +273,7 @@ def main():
     ap.add_argument("--num-tokens", type=int, default=2400, help="MoGe only")
     ap.add_argument("--per-frame", action="store_true", help="Depth Pro 2 only: every image on its own instead of streaming")
     ap.add_argument("--window", type=int, default=4, help="Depth Pro 2 streaming: frames attended (incl. current)")
-    ap.add_argument("--set", nargs="*", default=[], help="parameters, e.g. fly_core=0.04 fly_grow=3 fly_margin=0.03 down=4")
+    ap.add_argument("--set", nargs="*", default=[], help="parameters, e.g. fly_core=0.04 fly_grow=6 fly_margin=0.02 down=4")
     ap.add_argument("--frames", nargs="+", help="offline: play frames.npz files (one scene each) instead of ROS")
     ap.add_argument("--eval", action="store_true", help="error below 3 m on hidden blocks (costs a second fill)")
     ap.add_argument("--stride", type=int, default=1, help="every n-th pixel in the point clouds")
@@ -283,7 +281,7 @@ def main():
     ap.add_argument("--color", default="/camera/color/image_raw")
     ap.add_argument("--depth", default="/camera/depth/image_raw")
     ap.add_argument("--info", default="/camera/color/camera_info")
-    ap.add_argument("--web", action="store_true", help="serve the web viewer in the local network instead of a local window")
+    ap.add_argument("--serve", action="store_true", help="gRPC server for a Rerun viewer on another machine instead of a local window")
     ap.add_argument("--memory-limit", default="8GB", help="data kept by the viewer; oldest frames dropped beyond")
     a = ap.parse_args()
 
@@ -303,7 +301,7 @@ def main():
             rec.flush()
             if getattr(model, "reset", None):
                 model.reset()                       # streaming models: no context across scenes
-        if a.web:                                   # the server lives in this process
+        if a.serve:                                 # the server lives in this process
             print("All scenes logged; the server keeps running (Ctrl+C to quit).", flush=True)
             while True:
                 time.sleep(1)
