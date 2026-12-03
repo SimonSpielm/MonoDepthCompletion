@@ -117,16 +117,19 @@ class GradientFusion:
         already sees the object in front while the model still sees the one behind; that
         residual would bend the whole object. A measurement is dropped if it is off by more
         than `mis_tol` from the model at its own cell but fits the nearest or farthest model
-        depth within mis_win x mis_win cells at least twice as well.
+        depth within mis_win x mis_win cells at least twice as well. Deviations above
+        `gross_tol` are tested in the wider gross_win window (a strip of wall seen up to 30 px
+        below a black monitor's model edge pulled the whole monitor backwards).
     Inputs and output are torch tensors (float32, same device).
     """
 
     def __init__(self, down=2, lam=1.0, mu=1e-4, sigma_edge=0.05, outlier=1.0, iters=80, tol=1e-4,
-                 mis_tol=0.15, mis_win=15):
+                 mis_tol=0.15, mis_win=15, gross_tol=0.5, gross_win=51):
         self.down, self.lam, self.mu = down, lam, mu
         self.sigma_edge, self.outlier = sigma_edge, outlier
         self.iters, self.tol = iters, tol
         self.mis_tol, self.mis_win = mis_tol, mis_win
+        self.gross_tol, self.gross_win = gross_tol, gross_win
         self._c_prev = None      # warm start with the correction field of the previous frame
 
     @staticmethod
@@ -183,10 +186,13 @@ class GradientFusion:
             med = torch.quantile(rh, 0.5) if rh.numel() <= 16_000_000 else rh.median()
             wm = wm * (1.0 / (1.0 + ((r - med) / self.outlier) ** 2))
         if self.mis_tol > 0:
-            near = _pool(torch.where(ok, gM, torch.full_like(gM, 1e3)), self.mis_win, "min")
-            far = _pool(torch.where(ok, gM, torch.full_like(gM, -1e3)), self.mis_win, "max")
-            best = torch.minimum(torch.abs(zlog - near), torch.abs(zlog - far))
-            moved = (torch.abs(r) > self.mis_tol) & (best < 0.5 * torch.abs(r))
+            def fits_elsewhere(win):
+                near = _pool(torch.where(ok, gM, torch.full_like(gM, 1e3)), win, "min")
+                far = _pool(torch.where(ok, gM, torch.full_like(gM, -1e3)), win, "max")
+                return torch.minimum(torch.abs(zlog - near), torch.abs(zlog - far)) < 0.5 * torch.abs(r)
+            moved = (torch.abs(r) > self.mis_tol) & fits_elsewhere(self.mis_win)
+            if self.gross_tol > 0:
+                moved = moved | ((torch.abs(r) > self.gross_tol) & fits_elsewhere(self.gross_win))
             wm = torch.where(moved, torch.zeros_like(wm), wm)
 
         # edge-aware smoothness

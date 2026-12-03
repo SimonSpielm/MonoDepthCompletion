@@ -58,8 +58,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from depth_fusion import GradientFusion, fill, ramp_pixels  # noqa: E402
 from depth_models import MODELS, load_model  # noqa: E402
 
-FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win")
-INT_KEYS = ("down", "iters", "mis_win", "fly_grow", "seam_win")
+FUSION_KEYS = ("down", "lam", "mu", "sigma_edge", "outlier", "iters", "tol", "mis_tol", "mis_win", "gross_tol", "gross_win")
+INT_KEYS = ("down", "iters", "mis_win", "gross_win", "fly_grow", "seam_win")
 FILLED_COLOR = (255, 140, 0)
 REMOVED_COLOR = (255, 0, 255)
 NEAR_M = 3.0

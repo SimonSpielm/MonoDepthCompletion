@@ -220,7 +220,13 @@ Implementation (`GradientFusion`):
   already sees the chair behind it (1.65 m). Used as data, this strip would pull the whole chair
   towards the monitor. A measurement is dropped if it is more than 15 % (`mis_tol`) off the model
   at its own cell but fits the nearest or farthest model depth within 15 cells (`mis_win`) at
-  least twice as well.
+  least twice as well. Gross deviations (more than 65 %, `gross_tol` = 0.5 in log depth) are
+  tested in a wider window of 51 cells (`gross_win`): at the top edge of a black monitor the
+  sensor saw the wall (2.15 m) up to 30 px below the model's monitor edge (0.7 m), beyond the
+  15-cell window. Kept as data, this factor-3 residual pulled the monitor, which has hardly any
+  measurements of its own, towards the wall (Depth Pro 2 B streaming, office scene: 3.8 % of the
+  filled monitor pixels behind 0.85 m, 0 % with the wider test; benchmark unchanged at 2.95 %).
+  The wider window for all measurements would cost accuracy (2.95 → 3.22 %).
 - It is solved with preconditioned CG (conjugate gradients) on the GPU, 80 iterations. The start
   value is the c of the last frame, which speeds up live operation.
 - c is brought to full resolution bilinearly.
@@ -244,6 +250,7 @@ too; it is as good in large holes but much worse at edges (15–19 % bleeding) a
 | `mu` | 1e-4 | decay of c towards 0 |
 | `outlier` | 1.0 | outlier scale (log units) |
 | `mis_tol`, `mis_win` | 0.15, 15 cells | neighbouring-object check (0 = off) |
+| `gross_tol`, `gross_win` | 0.5, 51 cells | same check in a wider window for gross deviations (0 = off) |
 | `iters` | 80 | CG iterations |
 
 ### Step 0: flying-pixel filter on the model depth
